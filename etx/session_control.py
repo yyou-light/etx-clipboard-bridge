@@ -1,8 +1,10 @@
 """Fixed Worker queue capabilities for the execution-enabled X11 profile."""
+import getpass
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -150,6 +152,288 @@ class ControlWorker(Worker):
             require(output.is_dir() and not output.is_symlink(),'TASK_OUTPUT_REJECTED')
             atomic_json(output/'selftest-release.json',{'request_id':rid})
         return {'released':ids}
+
+    @staticmethod
+    def _current_owner():
+        if os.name == 'posix':
+            import pwd
+            return pwd.getpwuid(os.geteuid()).pw_name
+        return getpass.getuser()
+
+    @staticmethod
+    def _lsf_available():
+        return shutil.which('bjobs') is not None
+
+    @staticmethod
+    def _run_lsf(argv):
+        return subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, timeout=10)
+
+    @staticmethod
+    def _is_lsf_not_found(text):
+        lowered = text.lower()
+        return ('is not found' in lowered or 'no job found' in lowered
+                or 'no unfinished job found' in lowered)
+
+    def _lsf_health_check(self, owner):
+        try:
+            reply = self._run_lsf(['bjobs', '-u', owner, '-json', '-o', 'jobid stat'])
+        except (OSError, subprocess.TimeoutExpired):
+            raise Rejected('LSF_QUERY_FAILED') from None
+        stdout = reply.stdout or b''
+        stderr = reply.stderr or b''
+        require(len(stdout) <= 1048576, 'LSF_QUERY_FAILED')
+        if reply.returncode == 0:
+            try:
+                parsed = json.loads(stdout)
+                if isinstance(parsed, dict) and 'RECORDS' in parsed:
+                    return
+            except (ValueError, TypeError):
+                pass
+        combined = (stdout + b'\n' + stderr).decode('utf-8', errors='replace')
+        require(self._is_lsf_not_found(combined), 'LSF_QUERY_FAILED')
+
+    def _query_lsf_records(self, argv):
+        try:
+            reply = self._run_lsf(argv)
+        except (OSError, subprocess.TimeoutExpired):
+            raise Rejected('LSF_QUERY_FAILED') from None
+        stdout = reply.stdout or b''
+        stderr = reply.stderr or b''
+        require(len(stdout) <= 65536, 'LSF_QUERY_FAILED')
+        if stdout.strip():
+            try:
+                rows = json.loads(stdout)['RECORDS']
+                if not isinstance(rows, list):
+                    raise ValueError('bad records')
+            except (ValueError, KeyError, TypeError):
+                combined = (stdout + b'\n' + stderr).decode('utf-8', errors='replace')
+                if self._is_lsf_not_found(combined):
+                    return []
+                raise Rejected('LSF_QUERY_FAILED') from None
+            normalized = []
+            for item in rows:
+                require(isinstance(item, dict), 'LSF_QUERY_FAILED')
+                row = {key.lower(): str(value).strip() for key, value in item.items()}
+                if 'error' in row:
+                    if self._is_lsf_not_found(row['error']):
+                        continue
+                    raise Rejected('LSF_QUERY_FAILED')
+                normalized.append(row)
+            return normalized
+        combined = (stdout + b'\n' + stderr).decode('utf-8', errors='replace')
+        if reply.returncode == 0 or self._is_lsf_not_found(combined):
+            return []
+        raise Rejected('LSF_QUERY_FAILED')
+
+    def _discover_lsf_jobs(self, rid, explicit_job_id=''):
+        directory = self.queue.job(rid)
+        output = directory / 'output'
+        binding_job_id = None
+        if output.exists():
+            self.module.private_directory(output)
+            binding = self.module.read_json(output / 'lsf-job.json')
+            if binding is not None:
+                binding_job_id = binding.get('job_id')
+                require(isinstance(binding_job_id, str)
+                        and re.fullmatch(r'[1-9][0-9]{0,19}', binding_job_id) is not None,
+                        'LSF_JOB_BINDING_REJECTED')
+        if explicit_job_id:
+            require(re.fullmatch(r'[1-9][0-9]{0,19}', explicit_job_id) is not None,
+                    'LSF_JOB_BINDING_REJECTED')
+        if not self._lsf_available():
+            require(binding_job_id is None and not explicit_job_id, 'LSF_COMMAND_UNAVAILABLE')
+            return []
+        owner = self._current_owner()
+        fields = 'jobid stat queue:128 user:128 job_name:128'
+        found = {}
+        if binding_job_id is not None:
+            for row in self._query_lsf_records(['bjobs', '-a', '-u', owner, '-json', '-o', fields, binding_job_id]):
+                require(row.get('jobid') == binding_job_id and row.get('user') == owner
+                        and row.get('job_name') == 'etx-sim-' + rid, 'LSF_JOB_IDENTITY_MISMATCH')
+                found[binding_job_id] = row
+        for row in self._query_lsf_records(['bjobs', '-a', '-u', owner, '-J', 'etx-sim-' + rid,
+                                            '-json', '-o', fields]):
+            if row.get('user') == owner and row.get('job_name') == 'etx-sim-' + rid and row.get('jobid'):
+                found[row['jobid']] = row
+        if explicit_job_id:
+            for row in self._query_lsf_records(['bjobs', '-a', '-u', owner, '-json', '-o', fields, explicit_job_id]):
+                require(row.get('jobid') == explicit_job_id and row.get('user') == owner,
+                        'LSF_JOB_IDENTITY_MISMATCH')
+                found[explicit_job_id] = row
+        if not found:
+            self._lsf_health_check(owner)
+        return [found[key] for key in sorted(found)]
+
+    def _worker_is_busy(self, worker_id):
+        if not worker_id or not self.queue.worker_online(worker_id):
+            return False
+        heartbeat = self.module.read_json(self.queue.workers / (worker_id + '.json')) or {}
+        return heartbeat.get('busy') is True
+
+    def _prune_active_unlocked(self, rid):
+        active = self.module.read_json(self.queue.active)
+        if not active:
+            return False
+        if 'workers' in active:
+            workers = active.get('workers') or {}
+            updated = {wid: assigned for wid, assigned in workers.items() if assigned != rid}
+            changed = len(updated) != len(workers)
+            if changed:
+                next_active = dict(active, workers=updated)
+                self.module.put_json(self.queue.active, next_active)
+                pending = self.queue.current_workers(next_active)
+                self.queue.refresh_guard(self.queue.job(next_active['request_id']), pending)
+            return changed
+        if active.get('request_id') == rid:
+            self.queue.active.unlink()
+            return True
+        return False
+
+    def _make_backup_dir(self, operation, rid):
+        base = self.queue.root / 'backups'
+        self.module.private_directory(base, create=True)
+        stamp = f'{int(time.time())}-{os.getpid()}'
+        target = base / f'job-control-{operation}-{rid}-{stamp}'
+        suffix = 0
+        while target.exists():
+            suffix += 1
+            target = base / f'job-control-{operation}-{rid}-{stamp}-{suffix}'
+        target.mkdir(mode=0o700)
+        return target
+
+    def _settle_job(self, rid, new_state, operation):
+        with self.queue.transact():
+            directory = self.queue.job(rid)
+            req = self.module.read_json(directory / 'request.json')
+            require(req is not None and req.get('request_id') == rid, 'REQUEST_NOT_FOUND')
+            prior = self.module.read_json(directory / 'state.json') or {'state': 'queued'}
+            if prior.get('state') in self.module.SAFE_TERMINAL:
+                self._prune_active_unlocked(rid)
+                return {'already_settled': True, 'state': prior['state'], 'backup': None}
+            require(not self.queue.live(directory) and not self._worker_is_busy(req.get('worker_id')),
+                    'WORKER_STILL_ACTIVE')
+            backup = self._make_backup_dir(operation, rid)
+            self.module.put_json(backup / 'state-before.json', prior)
+            active_before = self.module.read_json(self.queue.active)
+            if active_before is not None:
+                self.module.put_json(backup / 'active-before.json', active_before)
+            self.module.put_json(directory / 'state.json', new_state)
+            self._prune_active_unlocked(rid)
+            require(not self.queue.pending_request(rid), 'SETTLE_VERIFY_FAILED')
+            return {'already_settled': False, 'state': new_state['state'], 'backup': str(backup)}
+
+    def _parse_job_control_args(self, args):
+        require(isinstance(args, dict) and set(args).issubset({'request_id', 'lsf_job_id'})
+                and 'request_id' in args, 'BAD_ARGUMENTS')
+        rid = identifier(args['request_id'])
+        explicit = args.get('lsf_job_id', '')
+        require(isinstance(explicit, str), 'LSF_JOB_BINDING_REJECTED')
+        explicit = explicit.strip()
+        if explicit:
+            require(re.fullmatch(r'[1-9][0-9]{0,19}', explicit) is not None, 'LSF_JOB_BINDING_REJECTED')
+        return rid, explicit
+
+    def resolve_task(self, args):
+        self.require_active()
+        rid, explicit = self._parse_job_control_args(args)
+        with self.queue.transact():
+            directory = self.queue.job(rid)
+            req = self.module.read_json(directory / 'request.json')
+            require(req is not None and req.get('request_id') == rid, 'REQUEST_NOT_FOUND')
+            prior = self.module.read_json(directory / 'state.json') or {'state': 'queued'}
+            if prior.get('state') in self.module.SAFE_TERMINAL:
+                pruned = self._prune_active_unlocked(rid)
+                return {'request_id': rid, 'operation': 'resolve', 'state': prior['state'],
+                        'already_resolved': True, 'active_pruned': pruned}
+            require(prior.get('state') == 'needs_review', 'REQUEST_NOT_NEEDS_REVIEW')
+            require(not self.queue.live(directory) and not self._worker_is_busy(req.get('worker_id')),
+                    'WORKER_STILL_ACTIVE')
+        records = self._discover_lsf_jobs(rid, explicit)
+        for row in records:
+            require(row.get('stat') in ('DONE', 'EXIT'), 'LSF_JOB_STILL_ACTIVE')
+        lsf_summary = [{'job_id': row['jobid'], 'stat': row.get('stat')} for row in records]
+        new_state = {
+            'state': 'exited',
+            'exit_code': prior.get('exit_code', 1),
+            'reason': 'resolved_verified_terminal',
+            'previous_state': prior.get('state'),
+            'previous_reason': prior.get('reason'),
+        }
+        if lsf_summary:
+            new_state['lsf_jobs'] = lsf_summary
+        elif explicit:
+            new_state['lsf_jobs'] = [{'job_id': explicit, 'stat': 'PURGED'}]
+        settled = self._settle_job(rid, new_state, 'resolve')
+        return {'request_id': rid, 'operation': 'resolve', 'state': settled['state'],
+                'resolved': not settled['already_settled'], 'lsf_jobs': new_state.get('lsf_jobs', []),
+                'backup': settled['backup']}
+
+    def cancel_task(self, args):
+        self.require_active()
+        rid, explicit = self._parse_job_control_args(args)
+        with self.queue.transact():
+            directory = self.queue.job(rid)
+            req = self.module.read_json(directory / 'request.json')
+            require(req is not None and req.get('request_id') == rid, 'REQUEST_NOT_FOUND')
+            worker_id = req.get('worker_id')
+            prior = self.module.read_json(directory / 'state.json') or {'state': 'queued'}
+            if prior.get('state') in self.module.SAFE_TERMINAL:
+                pruned = self._prune_active_unlocked(rid)
+                return {'request_id': rid, 'operation': 'cancel', 'state': prior['state'],
+                        'already_terminal': True, 'active_pruned': pruned}
+            self.module.put_json(directory / 'lease.json', {'until': 0})
+            if prior.get('state') == 'queued':
+                backup = self._make_backup_dir('cancel', rid)
+                self.module.put_json(backup / 'state-before.json', prior)
+                active_before = self.module.read_json(self.queue.active)
+                if active_before is not None:
+                    self.module.put_json(backup / 'active-before.json', active_before)
+                cancelled = {'state': 'not_started', 'reason': 'cancelled_by_user', 'previous_state': 'queued'}
+                self.module.put_json(directory / 'state.json', cancelled)
+                self._prune_active_unlocked(rid)
+                return {'request_id': rid, 'operation': 'cancel', 'state': 'not_started',
+                        'cancelled': True, 'lsf_jobs': [], 'backup': str(backup)}
+        records = self._discover_lsf_jobs(rid, explicit)
+        active_ids = [row['jobid'] for row in records if row.get('stat') not in ('DONE', 'EXIT')]
+        for job_id in active_ids:
+            try:
+                self._run_lsf(['bkill', job_id])
+            except subprocess.TimeoutExpired:
+                pass
+            except OSError:
+                raise Rejected('LSF_COMMAND_UNAVAILABLE') from None
+        if active_ids:
+            deadline = time.monotonic() + 60
+            while True:
+                records = self._discover_lsf_jobs(rid, explicit)
+                if all(row.get('stat') in ('DONE', 'EXIT') for row in records):
+                    break
+                require(time.monotonic() < deadline, 'LSF_CANCEL_UNCONFIRMED')
+                time.sleep(1)
+        worker_deadline = time.monotonic() + 20
+        while True:
+            snapshot = self.queue.snapshot(rid)
+            busy = self._worker_is_busy(worker_id)
+            online = self.queue.worker_online(worker_id) if worker_id else False
+            if not busy and (snapshot['state'] in self.module.TERMINAL or not online):
+                break
+            require(time.monotonic() < worker_deadline, 'WORKER_CANCEL_UNCONFIRMED')
+            time.sleep(0.5)
+        lsf_summary = [{'job_id': row['jobid'], 'stat': row.get('stat')} for row in records]
+        new_state = {
+            'state': 'exited',
+            'exit_code': 143,
+            'reason': 'cancelled_by_user',
+            'previous_state': prior.get('state'),
+            'previous_reason': prior.get('reason'),
+        }
+        if lsf_summary:
+            new_state['lsf_jobs'] = lsf_summary
+        settled = self._settle_job(rid, new_state, 'cancel')
+        return {'request_id': rid, 'operation': 'cancel', 'state': settled['state'],
+                'cancelled': not settled['already_settled'], 'killed_lsf_jobs': active_ids,
+                'lsf_jobs': lsf_summary, 'backup': settled['backup']}
 
     def run_executor(self,profile):
         require(profile in self.config['executor_profiles'],'BAD_WORKER_PROFILE')

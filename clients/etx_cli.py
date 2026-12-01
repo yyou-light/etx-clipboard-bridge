@@ -645,6 +645,10 @@ def main():
     submit.add_argument('--case',required=True); submit.add_argument('--seed',type=int,default=0)
     submit.add_argument('--profile'); submit.add_argument('--worker-id')
     status=commands.add_parser('status'); status.add_argument('--request-id',required=True)
+    for op in ('cancel','resolve'):
+        ctrl=commands.add_parser(op)
+        ctrl.add_argument('--request-id',required=True)
+        ctrl.add_argument('--lsf-job-id',default='')
     read=commands.add_parser('read'); read.add_argument('--remote',required=True); read.add_argument('--name',required=True)
     upload=commands.add_parser('upload'); upload.add_argument('--manifest',required=True)
     receipt=commands.add_parser('receipt'); receipt.add_argument('--transaction-id',required=True)
@@ -677,6 +681,10 @@ def main():
             result=project.results_many(args.request_id)
             if not args.full: result=compact_batch(result)
         elif args.command=='status': result=project.rpc('status',{'request_id':args.request_id})
+        elif args.command in ('cancel','resolve'):
+            payload={'request_id':args.request_id}
+            if args.lsf_job_id: payload['lsf_job_id']=args.lsf_job_id
+            result=project.rpc(args.command+'_task',payload,args.command)
         elif args.command=='read': result=project.read(args.remote,args.name)
         elif args.command=='upload': result=project.upload(args.manifest)
         elif args.command=='receipt': result=project.rpc('receipt',{'transaction_id':args.transaction_id})

@@ -20,6 +20,11 @@
 
 源码上传必须带基线 SHA256，安装保留事务备份与原子校验。冲突时只处理冲突文件，不重装整套通道。不要为解除占用直接删除锁、任务、私有进度或 FSDB 读取记录。
 
+需要远程中止正在运行/排队的任务，或释放超限/断连遗留的 `needs_review` 占位时，使用客户端内建受控命令（执行前均会备份 `state.json` 与 `active.json`，且只影响目标 `request_id`）：
+
+- `python clients/etx_cli.py --operation-id <id> cancel --request-id <req_id> [--lsf-job-id <job_id>]`：吊销共享 `lease.json`，若存在活跃 LSF 作业则 `bkill` 并等待终态确认，确认 Worker 空闲后结算为安全终态并释放槽位。
+- `python clients/etx_cli.py --operation-id <id> resolve --request-id <req_id> [--lsf-job-id <job_id>]`：不杀进程；严格核实租约已过期、Worker 空闲且无活跃 LSF 作业后，将 `needs_review` 结算为 `exited` 并释放槽位（若有活跃 LSF 作业则拒绝并报 `LSF_JOB_STILL_ACTIVE`）。
+
 ## 跨节点与 FSDB
 
 接收端和 Worker 可选择不同节点，前提是准确安装根、队列和锁目录一致且可访问。锁使用 POSIX 文件锁；站点的 NFS 跨节点锁语义须先做自己的验收。来源环境的五路成功不等于每种 NFS 的竞争与断连行为都通过。

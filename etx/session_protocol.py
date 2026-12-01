@@ -26,7 +26,8 @@ ID = re.compile(r'[0-9a-f]{32}\Z')
 SHA = re.compile(r'[0-9a-f]{64}\Z')
 OPS = frozenset(('hello', 'close', 'read_batch', 'read_begin', 'read_chunk', 'read_log', 'native_log', 'search',
     'upload_begin', 'upload_chunk', 'upload_status', 'commit', 'restore', 'receipt',
-    'workers', 'submit_simmer', 'status', 'status_many', 'submit_task', 'task_result', 'release_selftests'))
+    'workers', 'submit_simmer', 'status', 'status_many', 'submit_task', 'task_result', 'release_selftests',
+    'cancel_task', 'resolve_task'))
 
 
 class Rejected(Exception):

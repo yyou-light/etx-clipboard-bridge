@@ -90,7 +90,8 @@ class Dispatcher:
                 # These operations have their own stable transaction/queue IDs;
                 # they recover from a committed action with a lost RPC receipt.
                 require(operation in ('commit','restore','submit_simmer','upload_begin',
-                    'upload_chunk','read_begin','read_batch','submit_task','release_selftests'), 'OPERATION_NEEDS_REVIEW')
+                    'upload_chunk','read_begin','read_batch','submit_task','release_selftests',
+                    'cancel_task','resolve_task'), 'OPERATION_NEEDS_REVIEW')
             atomic_json(receipt_path, {'operation_digest':fingerprint, 'state':'started'})
             try:
                 result = self.perform(operation, arguments)
@@ -112,7 +113,8 @@ class Dispatcher:
             'receipt':self.files.receipt}
         if operation in file_operations:
             return file_operations[operation](arguments)
-        if operation in ('workers','submit_simmer','status','status_many','submit_task','task_result','release_selftests'):
+        if operation in ('workers','submit_simmer','status','status_many','submit_task','task_result',
+                         'release_selftests','cancel_task','resolve_task'):
             require(self.worker is not None, 'WORKERS_DISABLED')
             return getattr(self.worker, operation)(arguments)
         if operation == 'read_log':
