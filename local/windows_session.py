@@ -20,16 +20,22 @@ from pathlib import Path
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'etx'))
 from session_protocol import (Crypto, Rejected, require, request, strict_json,
-    canonical, advertised_certificate, sha, digest, MAX_WIRE, MAGIC,is_frame,normalize_frame)
+    canonical, advertised_certificate, sha, digest, MAX_WIRE, MAGIC,MAGIC_CRLF,is_frame,normalize_frame)
 from session_files import atomic_json
 
 INTERRUPTION_RETRY_DELAY = 30
 INTERRUPTION_WAIT_LIMIT = 300
+MAX_PROTOCOL_RETRIES = 3
+PROTOCOL_HEADERS = tuple(header.encode('utf-16-le') for header in (MAGIC,MAGIC_CRLF))
 INTERRUPTION_READ_ERRORS = frozenset(('CLIPBOARD_NOT_PLAIN_TEXT', 'CLIPBOARD_SIZE_LIMIT'))
 BITMAP_BUFFERS = (8, 17)  # CF_DIB and CF_DIBV5 carry the pixels in global memory.
 BITMAP_HANDLES = (2, 9)   # CF_BITMAP and CF_PALETTE can be supplied from the DIB.
+IMAGE_CLIPBOARD_FORMATS = (2, 8, 17)  # CF_BITMAP, CF_DIB, CF_DIBV5
+IMAGE_FORMAT_NAMES = frozenset(('png', 'image/png', 'jfif', 'gif', 'image/jpeg', 'image/bmp', 'image/gif'))
 MAX_BITMAP_SNAPSHOT = 64 * 1024 * 1024
 MAX_OTHER_SNAPSHOT = 4 * 1024 * 1024
+# OpenText etxproxy 12.5.4.9877 enters INCR past 65,504 B and can permanently deadlock.
+MAX_OUTBOUND_WIRE = 63488
 
 
 def clipboard_text(data):
@@ -139,6 +145,28 @@ class Clipboard:
         finally:
             self.kernel.GlobalUnlock(handle)
 
+    def protocol_header(self,sequence):
+        # The caller receives just a boolean. Never snapshot user data to
+        # classify a change, including during an existing quiet period.
+        with self.opened():
+            if self.user.GetClipboardSequenceNumber()!=sequence:
+                return False
+            if not self.user.IsClipboardFormatAvailable(13):
+                return False
+            handle=self.user.GetClipboardData(13)
+            if not handle:
+                return False
+            size=min(self.kernel.GlobalSize(handle),max(map(len,PROTOCOL_HEADERS)))
+            pointer=self.kernel.GlobalLock(handle)
+            if not pointer:
+                return False
+            try:
+                # Delayed rendering itself can advance the sequence while
+                # this clipboard lock is held. The caller rechecks before CAS.
+                return ctypes.string_at(pointer,size).startswith(PROTOCOL_HEADERS)
+            finally:
+                self.kernel.GlobalUnlock(handle)
+
     def read_state(self):
         with self.opened():
             return {'text':self._read(),'sequence':self.user.GetClipboardSequenceNumber()}
@@ -152,23 +180,52 @@ class Clipboard:
         self.pump()
         return self.user.GetClipboardSequenceNumber()
 
+    def _image_format_info(self):
+        for number in IMAGE_CLIPBOARD_FORMATS:
+            if self.user.IsClipboardFormatAvailable(number):
+                return {'reason': 'bitmap', 'id': number}
+        number=0
+        checked=0
+        while checked<64:
+            number=self.user.EnumClipboardFormats(number)
+            if not number:
+                break
+            checked+=1
+            if number>=0xc000:
+                name=ctypes.create_unicode_buffer(256)
+                self.user.GetClipboardFormatNameW(number,name,256)
+                if name.value and name.value.strip().lower() in IMAGE_FORMAT_NAMES:
+                    return {'reason': 'image', 'id': number, 'name': name.value}
+        return None
+
     def snapshot(self):
         with self.opened():
-            has_bitmap=any(self.user.IsClipboardFormatAvailable(number) for number in BITMAP_BUFFERS)
-            text=self._read(allow_no_text=has_bitmap)
+            sequence=self.user.GetClipboardSequenceNumber()
+            image_info=self._image_format_info()
+            if image_info is not None:
+                # After the 30-second user quiet window, do not block X11 or
+                # copy/re-write multi-MB bitmaps back to Windows (which would
+                # re-notify etxc.exe). Proceed and clear the clipboard on restore.
+                return {'text':None,'formats':[],'sequence':sequence,'large_dropped':True}
+            try:
+                text=self._read()
+            except Rejected as exc:
+                if exc.code=='CLIPBOARD_SIZE_LIMIT':
+                    return {'text':None,'formats':[],'sequence':sequence,'large_dropped':True}
+                raise
+            protocol_residue=is_frame(text)
+            if text is not None and not protocol_residue and len(text.encode('utf-8'))>MAX_OUTBOUND_WIRE:
+                return {'text':None,'formats':[],'sequence':sequence,'large_dropped':True}
             formats=[]
             number=0
-            bitmap_bytes=other_bytes=0
+            other_bytes=0
             while True:
                 number=self.user.EnumClipboardFormats(number)
                 if not number:
                     break
-                if has_bitmap and number in BITMAP_HANDLES:
-                    # Windows can reconstruct these handles from the saved DIB.
-                    continue
                 # Registered formats use byte-copyable global memory; preserve
                 # bounded opaque OLE metadata as well as RTF/HTML text formats.
-                allowed=number in (1,7,13,16) or number in BITMAP_BUFFERS or 0xc000<=number<=0xffff
+                allowed=number in (1,7,13,16) or 0xc000<=number<=0xffff
                 format_name=None
                 if number>=0xc000:
                     name=ctypes.create_unicode_buffer(256)
@@ -181,19 +238,18 @@ class Clipboard:
                 require(bool(handle),'CLIPBOARD_READ_FAILED')
                 size=self.kernel.GlobalSize(handle)
                 require(size>0,'CLIPBOARD_SIZE_LIMIT')
-                if number in BITMAP_BUFFERS:
-                    bitmap_bytes+=size
-                    require(bitmap_bytes<=MAX_BITMAP_SNAPSHOT,'CLIPBOARD_SIZE_LIMIT')
-                else:
-                    other_bytes+=size
-                    require(other_bytes<=MAX_OTHER_SNAPSHOT,'CLIPBOARD_SIZE_LIMIT')
+                if not protocol_residue and number!=13 and size>MAX_OUTBOUND_WIRE:
+                    return {'text':None,'formats':[],'sequence':sequence,'large_dropped':True}
+                other_bytes+=size
+                if not protocol_residue and other_bytes>MAX_OTHER_SNAPSHOT:
+                    return {'text':None,'formats':[],'sequence':sequence,'large_dropped':True}
+                require(other_bytes<=MAX_OTHER_SNAPSHOT,'CLIPBOARD_SIZE_LIMIT')
                 pointer=self.kernel.GlobalLock(handle)
                 require(bool(pointer),'CLIPBOARD_READ_FAILED')
                 try:
                     formats.append((number,ctypes.string_at(pointer,size)))
                 finally:
                     self.kernel.GlobalUnlock(handle)
-            require(not has_bitmap or bitmap_bytes>0,'CLIPBOARD_FORMAT_NOT_RESTORABLE')
             return {'text':text,'formats':formats,
                 'sequence':self.user.GetClipboardSequenceNumber()}
 
@@ -254,7 +310,9 @@ class Clipboard:
                 self.put(1,raw)
                 self.put(7,raw)
                 self.put(16,(0x409).to_bytes(4,'little'))
-            return self.user.GetClipboardSequenceNumber()
+            written=self.user.GetClipboardSequenceNumber()
+        closed=self.user.GetClipboardSequenceNumber()
+        return closed if self.user.GetClipboardOwner()==self.owner else written
 
 
 CLIPBOARD_IO_TIMEOUT = 0.25
@@ -295,7 +353,7 @@ def _clipboard_worker(channel):
             operation, args, kwargs = channel.recv()
             if operation == 'close':
                 break
-            require(operation in ('snapshot','read','read_state','write','restore'),'CLIPBOARD_IO_OPERATION_REJECTED')
+            require(operation in ('snapshot','read','read_state','protocol_header','write','restore'),'CLIPBOARD_IO_OPERATION_REJECTED')
             try:
                 if operation == 'snapshot':
                     saved_snapshot = None
@@ -383,6 +441,7 @@ class ClipboardProcess:
         self.last_write_sequence=self._call('write',*args,**kwargs)
     def restore(self,*args,**kwargs):
         self.last_write_sequence=self._call('restore',*args,**kwargs)
+    def protocol_header(self,sequence):return self._call('protocol_header',sequence)
     def sequence(self):return self.user.GetClipboardSequenceNumber()
 
     def diagnostic(self):
@@ -454,16 +513,14 @@ class SharedUserPriority:
     def save(self):
         if self.path is not None:atomic_json(self.path,self.state)
 
-    def observe(self,sequence,force_user=False):
+    def observe(self,sequence,force_user=False,age=0):
         previous=self.load()
-        if previous is None:
-            # First observation cannot establish when the user copied. Give
-            # that existing content the same conservative thirty seconds.
-            self.state={'version':1,'sequence':sequence,
-                'until':self.now()+30 if self.path is not None or force_user else 0}
-            self.save()
-        elif force_user or sequence!=previous['sequence']:
-            self.state=dict(previous,sequence=sequence,until=self.now()+30)
+        if previous is None or force_user or sequence!=previous['sequence']:
+            until=previous['until'] if previous else 0
+            if previous or self.path is not None or force_user:
+                # A later observation can extend, but never shorten, protection.
+                until=max(until,self.now()+max(0,INTERRUPTION_RETRY_DELAY-age))
+            self.state={'version':1,'sequence':sequence,'until':until}
             self.save()
         return max(0,self.state['until']-self.now())
 
@@ -477,7 +534,12 @@ class SharedUserPriority:
 class Client:
     def __init__(self,config,clipboard,now=time.time,sleep=time.sleep,monotonic=None):
         self.config=config
+        self.copy_age=None
+        self.desktop_ledger=None
+        self.protocol_changes=0
         self.rpc_metrics=[]
+        self.business_send_state='not_sent'
+        self.recovery_probe=False
         self.clipboard=clipboard
         self.now=now
         self.sleep=sleep
@@ -500,10 +562,48 @@ class Client:
                 self.session=value.get('session')
                 self.session_expires=value.get('expires',0)
 
-    def protocol_frame_ledger(self):
+    def use_desktop(self,priority_path,probe=False):
+        # Called only inside the packet mutex. Share sequence metadata only.
+        if priority_path:
+            path=Path(priority_path)
+            require(path.is_absolute() and path.parent.name=='transport-queue' and
+                path.name.startswith('priority-') and path.suffix=='.json' and
+                path.parent.is_dir() and not path.parent.is_symlink() and
+                not path.is_symlink(),'USER_PRIORITY_STATE_REJECTED')
+            self.user_priority=SharedUserPriority(path,self.now)
+            self.copy_age=None
+            self.desktop_ledger=None
+            # Local requests cannot be decrypted with the sender's key. Keep
+            # the last eight outgoing digests scoped to this desktop and pair.
+            signer,peer=(Path(self.config[k]) for k in ('signer_cert','server_cert'))
+            if self.config.get('connection_state') and signer.is_file() and peer.is_file():
+                key=digest(path.name.encode()+digest(signer.read_bytes()).encode()+
+                    digest(peer.read_bytes()).encode())
+                self.desktop_ledger=path.with_name('frames-'+key+'.json')
+            if os.name=='nt' and isinstance(self.clipboard,ClipboardProcess):
+                try:
+                    import clipboard_clock
+                except ImportError:  # Older distributions have no idle clock.
+                    clipboard_clock=None
+                if clipboard_clock is not None and clipboard_clock.start(path):
+                    self.copy_age=lambda seq:clipboard_clock.age(path,seq)
+            # A reboot can recycle both the session number and sequence.
+            if os.name=='nt' and path.exists():
+                ticks=ctypes.WinDLL('kernel32').GetTickCount64
+                ticks.restype=ctypes.c_ulonglong
+                if path.stat().st_mtime < self.now()-ticks()/1000:
+                    self._observe_change(self.clipboard.sequence(),force=True)
+        if probe:
+            self.recovery_probe=True
+            self.session=None
+            self.session_expires=0
+
+    def protocol_frame_ledger(self,legacy=False):
         connection=self.config.get('connection_state')
         if not connection:return None,[]
         path=Path(connection).with_name('clipboard-protocol-hashes.json')
+        if self.desktop_ledger is not None and not legacy:
+            path=self.desktop_ledger
         hashes=[]
         if path.exists() or path.is_symlink():
             info=path.lstat()
@@ -527,7 +627,13 @@ class Client:
     def verify_protocol_baseline(self,text,pairing_fingerprint):
         """Recognize our authenticated protocol residue without consuming it."""
         _,hashes=self.protocol_frame_ledger()
-        if digest(normalize_frame(text).encode('ascii')) in hashes:
+        if self.desktop_ledger is not None:
+            hashes+=self.protocol_frame_ledger(legacy=True)[1]
+        try:
+            frame_hash=digest(normalize_frame(text).encode('ascii'))
+        except UnicodeError:
+            raise Rejected('BAD_FRAME') from None
+        if frame_hash in hashes:
             return  # Exact frame generated locally before a previous I/O failure.
         temporary=None
         try:
@@ -554,6 +660,7 @@ class Client:
         started = time.perf_counter()
         crypto_before = getattr(self.crypto, 'elapsed_seconds', 0.0)
         self.response_reads=0
+        self.authenticated_reply=False
         self.phase_metrics = {'seal_seconds': 0.0, 'verify_seconds': 0.0,
             'response_wait_seconds': 0.0, 'clipboard_restore_seconds': 0.0}
         try:
@@ -562,6 +669,13 @@ class Client:
             self.rpc_metrics.append({'id': message['id'], 'op': message['op'],
                 'seconds': round(time.perf_counter() - started, 6),
                 'response_reads':self.response_reads,
+                'authenticated_reply':self.authenticated_reply,
+                'user_priority_wait_seconds':round(self.user_priority_wait_seconds,6),
+                'protocol_changes':self.protocol_changes,
+                'protocol_retries':self.protocol_retries,
+                'copy_age_seconds':self.copy_age_seconds,
+                'interruption_count':self.interruption_count,
+                'interruption_retries':self.interruption_retries,
                 'crypto_seconds': round(getattr(self.crypto, 'elapsed_seconds', 0.0) - crypto_before, 6),
                 **{k: round(v, 6) for k, v in self.phase_metrics.items()}})
 
@@ -576,13 +690,41 @@ class Client:
         value=getattr(self.clipboard,name,None)
         return value if value is not None else self.clipboard.sequence() if hasattr(self.clipboard,'sequence') else None
 
+    def _observe_change(self,sequence,force=False):
+        previous=self.user_priority.load()
+        if not force and previous and previous['sequence']==sequence:
+            return self.user_priority.observe(sequence)
+        probe=getattr(self.clipboard,'protocol_header',None)
+        if probe is not None:
+            for attempt in range(3):
+                try:
+                    protocol=probe(sequence)
+                    break
+                except Rejected as exc:
+                    if exc.code!='CLIPBOARD_USER_CHANGED':
+                        raise
+                    # The originating app may still hold OpenClipboard.
+                    protocol=False
+                    if attempt<2:
+                        self.sleep(0.05)
+            if protocol:
+                # A header decides scheduling only. The full frame must
+                # still pass verify_protocol_baseline or reply binding.
+                self.protocol_changes+=1
+                self.user_priority.owned(sequence)
+                return self.user_priority.observe(sequence)
+        changed=previous is None or sequence!=previous['sequence']
+        age=self.copy_age(sequence) if self.copy_age and sequence and changed else None
+        self.copy_age_seconds=round(age,3) if age is not None else None
+        return self.user_priority.observe(sequence,force_user=force,age=age or 0)
+
     def _respect_user_priority(self,deadline=None):
         if not hasattr(self.clipboard,'sequence'):return None
         started=self.monotonic()
         try:
             while True:
                 sequence=self.clipboard.sequence()
-                remaining=self.user_priority.observe(sequence)
+                remaining=self._observe_change(sequence)
                 if remaining<=0:return sequence
                 if self.user_wait_deadline is None:
                     self.user_wait_deadline=self.monotonic()+INTERRUPTION_WAIT_LIMIT
@@ -590,19 +732,22 @@ class Client:
                 if self.monotonic()>=limit:
                     self.interruption_wait_expired=True
                     raise Rejected('CLIPBOARD_USER_BUSY')
-                # Metadata only during user protection, including repeated copy.
+                # Recheck the header only on another sequence change.
                 self.sleep(min(0.1,remaining,limit-self.monotonic()))
         finally:
             self.user_priority_wait_seconds+=self.monotonic()-started
 
     def _note_user(self):
         if hasattr(self.clipboard,'sequence'):
-            self.user_priority.observe(self.clipboard.sequence(),force_user=True)
+            self._observe_change(self.clipboard.sequence(),force=True)
 
     def _owned(self,name):
         self.user_priority.owned(self._sequence_for(name))
 
     def _exchange_with_retry(self,message,pairing_fingerprint=None):
+        self.protocol_changes=0
+        self.protocol_retries=0
+        self.copy_age_seconds=None
         self.interruption_count=0
         self.interruption_retries=0
         self.interruption_wait_expired=False
@@ -616,11 +761,21 @@ class Client:
                 return self._exchange_once(message,pairing_fingerprint,resume_sequence)
             except Rejected as exc:
                 if exc.code=='CLIPBOARD_IO_TIMEOUT':
-                    self._note_user()
+                    # The I/O helper has exited. Never probe a closed channel.
+                    if hasattr(self.clipboard,'sequence'):
+                        self.user_priority.observe(self.clipboard.sequence(),force_user=True)
                     raise Rejected('CLIPBOARD_USER_PRIORITY_YIELD') from None
                 interrupted=(exc.code=='CLIPBOARD_USER_CHANGED' or
                     self.attempt_sent and exc.code in INTERRUPTION_READ_ERRORS)
+                protocols=self.protocol_changes
                 if interrupted:self._note_user()
+                if exc.code=='CLIPBOARD_PROTOCOL_CHANGED' or self.protocol_changes!=protocols:
+                    if message['op']=='close' or self.protocol_retries>=MAX_PROTOCOL_RETRIES:
+                        raise Rejected('CLIPBOARD_PROTOCOL_CHANGED') from None
+                    self.protocol_retries+=1
+                    self.sleep(0.1*self.protocol_retries)
+                    resume_sequence=None
+                    continue
                 # Legacy/test adapters without sequence observation retain
                 # their fail-stop behavior; never poll ordinary user text.
                 if message['op']=='close' or not interrupted or not hasattr(self.clipboard,'sequence'):
@@ -648,6 +803,8 @@ class Client:
         # Start the frame lifetime after the user has finished copying.
         message=request(message['session'],message['op'],message['args'],message['id'],now=self.now())
         wire=self.measured('seal_seconds',self.crypto.seal,message,encrypted=message['op']!='hello')
+        outbound_wire=normalize_frame(wire).replace(MAGIC,'ETX_SESSION_V1\r\n',1)
+        require(len(outbound_wire.encode('ascii'))<=MAX_OUTBOUND_WIRE,'OUTBOUND_FRAME_TOO_LARGE')
         if permitted_sequence is not None:
             require(self.clipboard.sequence()==permitted_sequence,'CLIPBOARD_USER_CHANGED')
         saved=self.clipboard.snapshot() if hasattr(self.clipboard,'snapshot') else None
@@ -657,6 +814,10 @@ class Client:
             require(self.clipboard.sequence()==resume_sequence,'CLIPBOARD_USER_CHANGED')
         baseline=saved['text'] if saved is not None else self.clipboard.read()
         restore_baseline=baseline
+        if baseline is not None and not is_frame(baseline) and len(baseline.encode('utf-8'))>MAX_OUTBOUND_WIRE:
+            restore_baseline=None
+            if saved is not None:
+                saved=dict(saved,text=None,formats=[])
         if is_frame(baseline):
             # A previous failed call or legacy handoff may have restored an
             # authenticated reply instead of ordinary user data. Never clear
@@ -667,12 +828,19 @@ class Client:
             if saved is not None:
                 saved=dict(saved,text=None,formats=[])
         self.remember_protocol_frame(wire)
+        # A failed write may already have published bytes. Never downgrade
+        # this call's evidence on retries, re-pairing, or later chunks.
+        if message['op']!='hello' and self.business_send_state=='not_sent':
+            self.business_send_state='uncertain'
         if saved is not None:
-            self.clipboard.write(wire,expected=baseline,compare=True,
+            self.clipboard.write(wire,expected=baseline,
+                compare=not saved.get('large_dropped',False),
                 expected_sequence=saved['sequence'])
         else:
             self.clipboard.write(wire,expected=baseline,compare=True)
         self.attempt_sent=True
+        if message['op']!='hello':
+            self.business_send_state='sent'
         self._owned('last_write_sequence')
         last_owned=wire
         last_owned_sequence=self._sequence_for('last_write_sequence')
@@ -697,11 +865,17 @@ class Client:
                     self.response_reads+=1
                     last_sequence=self._sequence_for('last_read_sequence') if sequence is not None else None
                     last_probe=self.monotonic()
-                if (hasattr(self.clipboard,'last_read_sequence') and text==wire and
-                        last_owned_sequence is not None and last_sequence!=last_owned_sequence):
-                    raise Rejected('CLIPBOARD_USER_CHANGED')
-                if text!=wire and not (is_frame(text) and normalize_frame(text)==wire):
-                    require(is_frame(text),'CLIPBOARD_USER_CHANGED')
+                if text==wire or (is_frame(text) and normalize_frame(text)==wire):
+                    if last_sequence is not None and last_sequence!=last_owned_sequence:
+                        # A proxy can republish our own CRLF/LF request.
+                        last_owned_sequence=last_sequence
+                        self.user_priority.owned(last_sequence)
+                        self.protocol_changes+=1
+                else:
+                    if not is_frame(text):
+                        if last_sequence is not None:
+                            self.user_priority.observe(last_sequence,force_user=True)
+                        raise Rejected('CLIPBOARD_USER_CHANGED')
                     checker=self.crypto
                     temporary=None
                     try:
@@ -726,21 +900,22 @@ class Client:
                                 if type(response.get('expires')) is int else None}
                         require(response.get('v')==1 and type(response.get('expires')) is int,
                             'RESPONSE_MISMATCH')
-                        # A valid but retired reply is not permission to reclaim
-                        # the clipboard. Yield for the shared 30-second window.
+                        # Never consume an authenticated reply to another
+                        # request. Restore by CAS, then retry the same ID.
                         require(isinstance(response.get('request_sha256'),str),
                             'PEER_REPLY_BINDING_REQUIRED')
-                        require(response.get('id')==message['id'] and
-                            response.get('session')==message['session'] and
-                            response['request_sha256']==digest(normalize_frame(wire).encode('utf-8')),
-                            'CLIPBOARD_USER_CHANGED')
                         last_owned=text
                         last_owned_sequence=self._sequence_for('last_read_sequence')
                         self.user_priority.owned(last_owned_sequence)
+                        require(response.get('id')==message['id'] and
+                            response.get('session')==message['session'] and
+                            response['request_sha256']==digest(normalize_frame(wire).encode('utf-8')),
+                            'CLIPBOARD_PROTOCOL_CHANGED')
                         require(response['expires']>=self.now(),'RESPONSE_MISMATCH')
                         if pairing:
                             os.replace(temporary,self.config['server_cert'])
                             temporary=None
+                        self.authenticated_reply=True
                         require(response.get('ok') is True,response.get('error','BAD_RESPONSE'))
                         completed=True
                         return response['result']
@@ -753,8 +928,6 @@ class Client:
                 self.sleep(0.1)
             raise Rejected('RPC_TIMEOUT_QUERY_SAME_ID')
         except Rejected as exc:
-            if exc.code=='RPC_TIMEOUT_QUERY_SAME_ID':
-                self._note_user()  # Give queued proxy work and user copy room.
             yielded=(exc.code=='CLIPBOARD_USER_CHANGED' or exc.code in INTERRUPTION_READ_ERRORS or exc.code=='CLIPBOARD_IO_TIMEOUT')
             raise
         finally:
@@ -773,15 +946,15 @@ class Client:
                 # Preserve a user's new clipboard contents rather than replacing it.
                 # A copy during reply verification also needs a quiet period
                 # before the next chunk. Same-ID retry recovers this result.
-                if exc.code=='CLIPBOARD_USER_CHANGED' or exc.code in INTERRUPTION_READ_ERRORS:self._note_user()
-                if completed and message['op']!='close' and (exc.code=='CLIPBOARD_USER_CHANGED' or
-                        exc.code in INTERRUPTION_READ_ERRORS):
-                    raise
+                if exc.code=='CLIPBOARD_USER_CHANGED' or exc.code in INTERRUPTION_READ_ERRORS:
+                    if completed and message['op']!='close':
+                        raise
+                    self._note_user()
             finally:
                 self.phase_metrics['clipboard_restore_seconds'] += time.perf_counter()-restore_started
 
     def hello(self,fingerprint=None,request_id=None):
-        value=self.exchange(request(request_id or uuid.uuid4().hex,'hello',{},now=self.now()),fingerprint)
+        value=self.exchange(request(uuid.uuid4().hex,'hello',{},request_id,now=self.now()),fingerprint)
         self.session=value['session']
         self.session_expires=value['expires']
         if self.config.get('connection_state'):
@@ -804,6 +977,15 @@ class Client:
                 if exc.code not in ('WRONG_SESSION','SESSION_EXPIRED') or attempt or operation=='close':
                     raise
                 self.hello()
+
+
+def exchange_summary(client):
+    calls=client.rpc_metrics
+    return dict(business_send_state=client.business_send_state,
+        recovery_probe=client.recovery_probe,
+        interruption_count=sum(r['interruption_count'] for r in calls),
+        interruption_retries=sum(r['interruption_retries'] for r in calls),
+        user_priority_wait_seconds=round(sum(r['user_priority_wait_seconds'] for r in calls),6))
 
 
 def main():
@@ -832,6 +1014,8 @@ def main():
         phase='packet_mutex'
         with packet_mutex():
             phase='exchange'
+            client.use_desktop(os.environ.get('ETX_QUEUE_PRIORITY_FILE'),
+                os.environ.get('ETX_QUEUE_RECOVERY_PROBE')=='1')
             if args.operation=='pair':
                 result=client.hello(sha(args.fingerprint))
             elif args.operation=='read-files':
@@ -845,9 +1029,7 @@ def main():
             'clipboard_restored':client.clipboard_restored,
             'protocol_baseline_recovered':client.protocol_baseline_recovered,
             'clipboard_io':board.diagnostic(),
-            'interruption_count':client.interruption_count,
-            'user_priority_wait_seconds':round(client.user_priority_wait_seconds,6),
-            'interruption_retries':client.interruption_retries,
+            **exchange_summary(client),
             'timings':{'launcher_to_python_seconds':launcher_seconds,
                 'python_seconds':round(time.perf_counter()-started,6),
                 'crypto_seconds':round(client.crypto.elapsed_seconds,6),
@@ -862,14 +1044,12 @@ def main():
             diagnostic['protocol_baseline_recovered']=getattr(client,'protocol_baseline_recovered',False)
             diagnostic['request_id']=getattr(client,'current_request_id',None)
             diagnostic['request_sent']=getattr(client,'attempt_sent',False)
-            diagnostic['interruption_count']=getattr(client,'interruption_count',0)
-            diagnostic['user_priority_wait_seconds']=round(getattr(client,'user_priority_wait_seconds',0),6)
-            diagnostic['interruption_retries']=getattr(client,'interruption_retries',0)
+            diagnostic.update(exchange_summary(client))
             diagnostic['interruption_wait_expired']=getattr(client,'interruption_wait_expired',False)
             diagnostic['timings']={'python_seconds':round(time.perf_counter()-started,6),'rpc':client.rpc_metrics}
             if exc.code=='RESPONSE_MISMATCH':
                 diagnostic['response_checks']=getattr(client,'response_checks',None)
-        if exc.code in ('CLIPBOARD_FORMAT_NOT_RESTORABLE','CLIPBOARD_NOT_PLAIN_TEXT') and board is not None:
+        if exc.code in ('CLIPBOARD_FORMAT_NOT_RESTORABLE','CLIPBOARD_NOT_PLAIN_TEXT','CLIPBOARD_USER_LARGE_DATA') and board is not None:
             diagnostic['clipboard_format']=getattr(board,'unsupported_format',None)
         atomic_json(Path(args.response_file),diagnostic)
         print(json.dumps({'ok':False,'error':exc.code}))

@@ -88,7 +88,14 @@ def mode(value):
 
 def clipboard_cooling():
     try:
-        health = load(INSTALL / ".work/x11/transport-queue/channel-health.json")
+        root = INSTALL
+        link = INSTALL / ".private/x11/session/desktop.json"
+        if link.exists():
+            config = load(link)
+            require(config.get("version") == 1 and isinstance(config.get("owner"), str)
+                    and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", config["owner"]), "ETX_DESKTOP_CONFIG_INVALID")
+            root = INSTALL.parent / config["owner"]
+        health = load(root / ".work/x11/transport-queue/channel-health.json")
         return health.get("version") == 1 and health["not_before"] - time.time() >= HYBRID_WAIT
     except (BridgeError, OSError, KeyError, TypeError, AttributeError):
         return False
@@ -240,7 +247,8 @@ def main(argv=None):
     for action in ("plan", "read"):
         command = actions.add_parser(action)
         command.add_argument("path")
-        command.add_argument("--transport", default="hybrid", type=mode)
+        command.add_argument("--transport", default="offline", type=mode,
+                             help="Defaults to offline (clipboard only, no fallback).")
         command.add_argument("--kind", choices=("text", "binary"))
         command.add_argument("--expected-bytes", type=int)
         command.add_argument("--timeout-seconds", type=int, default=900)

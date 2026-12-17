@@ -1,7 +1,9 @@
 # ETX Clipboard Bridge working rules
 
-- The public ETX bridge offers the clipboard (X11) channel and the configured GitHub Actions Runner channel for exact single-file reads. Runner refers to GitHub Actions. 剪切板, 剪贴板, and X11 refer to clipboard.
-- The public single-file entry is etx_bridge.py. Use an authorized site and project configuration, and follow the original channel and request on resume. Other clipboard actions use their existing entry points.
+- Read [the installation guide](docs/QUICKSTART.md) first. Identify fresh installation, upgrade or restart. Prefer existing configuration and identities.
+- All new tasks default to offline clipboard only. Unless the user explicitly asks for another transport, show only clipboard instructions, never suggest or configure a fallback, and report unsupported operations without switching channels.
+- For single-file text reads, use `etx_bridge.py` with the authorized site and project and `--transport offline`. Follow `resume` with the original request ID and configuration. Other clipboard actions retain their existing entry points.
+- For installation acceptance use `scripts/start.py verify` and a single authorized small UTF-8 file. Match the source, receipt and downloaded SHA256. Never send the personal setup ZIP to a public repository.
 
 - Keep source, real deployment settings, credentials and runtime results separate. Never commit `.private/`, `.work/`, keys, session files, business source, logs or waveforms.
 - Use the owner's existing logged-in graphical ETX. Do not create, resume or terminate ETX sessions, focus windows, or send simulated keyboard/mouse input.
@@ -13,7 +15,7 @@
 - One task per Worker, at most five distinct profiles `work01`–`work05`. Follow the original request ID. A timeout or uncertain outcome is queried, never blindly redispatched.
 - While simulations are running, combine status checks every 300 seconds. Do not poll Worker status when idle. This is a task-monitoring cadence, not a permanent clipboard watcher.
 - Protect exact FSDB paths against active writers and overlapping readers. Preserve an uncertain resource reservation; it must not block unrelated Worker profiles or completed files.
-- Clipboard synchronization is shared. Yield after a detected copy, wait 30 quiet seconds, keep the original request, and retain the 300-second interruption budget. Do not describe this as isolation or paste-completion detection.
+- Clipboard synchronization is shared. Protect user copies for 30 seconds, restarting on recopy. A protocol header neither starts a new pause nor clears an active one. Enable the optional metadata-only clock only with explicit permission. Preserve the original request and the 300-second interruption budget. Do not describe this as isolation or paste-completion detection.
 - Perform functional changes and synthetic checks in an isolated candidate. Never alter a live receiver or Worker merely to run unit tests. Live EDA, backend changes, deployment and version-control actions follow the owner's authorization.
 
 - Treat complete downloaded logs as temporary analysis data. Prefer bounded first-error/tail excerpts; after analysis retain key evidence and source identity/hashes, then remove verified task-owned local full logs and transient bodies. Preserve remote originals, source baselines, upload payloads and transaction credentials.

@@ -117,6 +117,47 @@ function Write-EtxQueueError {
         state_file=$StatePath} | ConvertTo-Json -Compress))
 }
 
+function Test-SessionReceiptNotSent {
+    param([object]$Reply, [string]$Operation, [string]$RequestId)
+    if (-not $Reply -or -not $Reply.PSObject.Properties['phase'] -or
+        -not $Reply.PSObject.Properties['error'] -or
+        -not $Reply.PSObject.Properties['ok'] -or $Reply.ok -ne $false -or
+        ($Reply.PSObject.Properties['request_sent'] -and $Reply.request_sent -ne $false)) {
+        return $false
+    }
+    if ($Reply.phase -in @('load_config','clipboard_init','client_init') -or
+        ($Reply.phase -eq 'packet_mutex' -and $Reply.error -eq 'CLIPBOARD_BUSY')) { return $true }
+    if ($Reply.phase -ne 'exchange') { return $false }
+    if ($Reply.PSObject.Properties['business_send_state'] -and
+        $Reply.business_send_state -cne 'not_sent') { return $false }
+    foreach ($name in @('request_sent','request_id','clipboard_io','interruption_count','interruption_retries','timings')) {
+        if (-not $Reply.PSObject.Properties[$name]) { return $false }
+    }
+    $lastOp = if ($Reply.clipboard_io -and $Reply.clipboard_io.PSObject.Properties['last_operation']) {
+        [string]$Reply.clipboard_io.last_operation
+    } else { '' }
+    $preWriteOp = ($lastOp -ceq 'snapshot') -or
+        ($Reply.error -ceq 'OUTBOUND_FRAME_TOO_LARGE' -and $lastOp -cin @('startup', 'restore'))
+    if ($Reply.request_sent -isnot [bool] -or $Reply.request_sent -or
+        $Reply.interruption_count -ne 0 -or $Reply.interruption_retries -ne 0 -or
+        -not $preWriteOp -or
+        -not $Reply.timings -or -not $Reply.timings.PSObject.Properties['rpc']) { return $false }
+    $rpc = @($Reply.timings.rpc)
+    if (-not $rpc.Count -or -not $rpc[-1]) { return $false }
+    $last = $rpc[-1]
+    foreach ($name in @('id','op','response_reads','response_wait_seconds')) {
+        if (-not $last.PSObject.Properties[$name]) { return $false }
+    }
+    if ($last.id -cnotmatch '^[0-9a-f]{32}$' -or $last.id -cne $Reply.request_id -or
+        $last.response_reads -ne 0 -or $last.response_wait_seconds -ne 0) { return $false }
+    for ($i=0; $i -lt $rpc.Count-1; $i++) {
+        if ($Operation -eq 'hello' -or -not $rpc[$i] -or
+            -not $rpc[$i].PSObject.Properties['op'] -or $rpc[$i].op -cne 'hello') { return $false }
+    }
+    if ($last.op -ceq 'hello' -and ($Operation -cne 'hello' -or -not $RequestId)) { return $true }
+    return ($last.op -ceq $Operation -and $last.id -ceq $RequestId)
+}
+
 function Invoke-SessionDelegate {
     param([hashtable]$Parameters, [scriptblock]$BeforeDispatch, [scriptblock]$OnNotSent,
         [object]$DispatchContext)
@@ -128,14 +169,23 @@ function Invoke-SessionDelegate {
     $statePath = $Parameters.OutputPath + '.queue.json'
     try {
         $kind = [string]$Parameters.Mode
+        $operation = 'hello'; $requestId = ''
         $requestSha = $null
         if ($Parameters.ContainsKey('SessionRequest')) {
             $requestSha = Get-SessionSha256 $Parameters.SessionRequest
             if ($Parameters.Mode -eq 'SessionRpc') {
                 $spec = Get-Content -LiteralPath $Parameters.SessionRequest -Raw -Encoding UTF8 | ConvertFrom-Json
                 if ($spec.op -notmatch '^[a-z][a-z0-9_]{0,63}$') { throw 'INVALID_QUEUE_OPERATION' }
-                $kind = 'rpc-' + $spec.op
+                $operation = $spec.op
+                $kind = 'rpc-' + $operation
             }
+            else {
+                $operation = 'read_batch'
+                $spec = $null
+                try { $spec = Get-Content -LiteralPath $Parameters.SessionRequest -Raw -Encoding UTF8 | ConvertFrom-Json }
+                catch { Write-Verbose 'The core will validate the read manifest' }
+            }
+            if ($spec -and $spec.PSObject.Properties['id']) { $requestId = $spec.id }
         }
         $configSha = Get-SessionSha256 $Parameters.SessionConfig
         $lease = Enter-EtxQueue $projectRoot $kind $statePath $script:queueRemainingSeconds
@@ -155,7 +205,17 @@ function Invoke-SessionDelegate {
                 $receiptBefore = [string]$itemBefore.LastWriteTimeUtc.Ticks + ':' +
                     [string]$itemBefore.Length + ':' + (Get-SessionSha256 $Parameters.OutputPath)
             }
-            Invoke-SessionDelegateRaw $Parameters
+            $priorFile = $env:ETX_QUEUE_PRIORITY_FILE
+            $priorProbe = $env:ETX_QUEUE_RECOVERY_PROBE
+            try {
+                $env:ETX_QUEUE_PRIORITY_FILE = $lease.PriorityFile
+                $env:ETX_QUEUE_RECOVERY_PROBE = [string][int]$lease.RecoveryProbe
+                Invoke-SessionDelegateRaw $Parameters
+            }
+            finally {
+                $env:ETX_QUEUE_PRIORITY_FILE = $priorFile
+                $env:ETX_QUEUE_RECOVERY_PROBE = $priorProbe
+            }
             $serviceSeconds = $script:sessionDelegateSeconds
             $reply = $null
             if (Test-Path -LiteralPath $Parameters.OutputPath) {
@@ -171,26 +231,29 @@ function Invoke-SessionDelegate {
             }
             if (-not $reply -and $script:sessionDelegateCode -eq 0) { throw 'ETX_RESPONSE_NOT_UPDATED' }
             Update-EtxChannelHealth $lease $reply
-            $provenNotSent = $reply -and $reply.PSObject.Properties['error'] -and
-                $reply.error -eq 'CLIPBOARD_BUSY' -and $reply.PSObject.Properties['phase'] -and
-                $reply.phase -eq 'packet_mutex'
+            $provenNotSent = Test-SessionReceiptNotSent $reply $operation $requestId
             if ($script:sessionDelegateCode -ne 0 -and $provenNotSent) {
-                # A pre-update caller may race our readiness probe. Only this
-                # exact pre-send error can be retried, with the SAME input ID.
                 $script:sessionDelegateNotSent = $true
                 if ($OnNotSent) { & $OnNotSent $DispatchContext }
-                $lease.NotSentRetries++
-                $lease.WaitSeconds += $serviceSeconds
-                Wait-EtxPacketIdle $lease
-                continue
+                if ($reply.phase -eq 'packet_mutex') {
+                    # A pre-update caller may race our readiness probe. Only this
+                    # exact pre-send error can be retried, with the SAME input ID.
+                    $lease.NotSentRetries++
+                    $lease.WaitSeconds += $serviceSeconds
+                    Wait-EtxPacketIdle $lease
+                    continue
+                }
+                Set-EtxQueueState $lease 'not_sent' $reply.error
+                if (-not $OnNotSent) { Write-EtxQueueError $reply.error $statePath }
             }
             $success = $script:sessionDelegateCode -eq 0 -and $reply -and
                 $reply.PSObject.Properties['ok'] -and $reply.ok -eq $true
             if ($reply -and $reply.PSObject.Properties['interruption_count']) {
                 $interrupted = [int]$reply.interruption_count -gt 0
             }
-            # read-files may contain several RPCs; the top-level interruption
-            # count describes only its last one. Conservatively omit long RPCs.
+            # Also tolerate older clients reporting only the final RPC's wait.
+            if ($reply -and $reply.PSObject.Properties['user_priority_wait_seconds'] -and
+                $reply.user_priority_wait_seconds -ge 0.5) { $interrupted=$true }
             if ($reply -and $reply.PSObject.Properties['timings'] -and $reply.timings.PSObject.Properties['rpc']) {
                 if (@($reply.timings.rpc | Where-Object seconds -ge 30).Count) { $interrupted=$true }
             }

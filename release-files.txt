@@ -31,6 +31,7 @@ etx/session_service.py
 etx/session_worker.py
 etx/site_config.py
 etx_bridge.py
+local/clipboard_clock.py
 local/windows_etx_packet.ps1
 local/windows_read_files.py
 local/windows_session.py

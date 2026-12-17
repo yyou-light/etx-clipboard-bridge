@@ -150,7 +150,15 @@ class Selection:
     def read(self):
         self.root.update()
         try:
-            return self.root.selection_get(selection=self.selection,type='STRING')
+            targets = self.root.selection_get(selection=self.selection, type='TARGETS')
+        except self.tk.TclError:
+            targets = None
+        if isinstance(targets, str):
+            atoms = set(targets.split())
+            if atoms and 'STRING' not in atoms:
+                return None
+        try:
+            return self.root.selection_get(selection=self.selection, type='STRING')
         except self.tk.TclError:
             return None
 

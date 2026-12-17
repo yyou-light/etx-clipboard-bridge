@@ -28,29 +28,19 @@ Windows 和 Linux 的私钥分别生成，不打入公共发布包。Windows `.p
 
 ## 单文件读取
 
-公开入口从安装目录加载读取客户端。命令接受两份私有配置，可以从其他项目目录调用。
+默认采用离线纯剪切板模式。按[安装指南第 5 节](QUICKSTART.md)创建两份私有配置，分别指定站点和当前项目。
 
 | 配置 | 填写内容 |
 | --- | --- |
-| [读取站点模板](../config/read-site.example.json) | 用 `clipboard` 启用已配对的剪切板。Runner 可设为 `null`，或填写 `repository`、分支 `ref`、工作流文件名 `workflow` 和接收证书及私钥的绝对路径。默认从 PATH 找已登录的 GitHub CLI 和 OpenSSL，也可显式指定 `gh`、`openssl` 的路径。 |
-| [读取项目模板](../config/read-project.example.json) | 填项目 `id`、结果与请求记录目录 `state_dir`、获准读的目录 `read_roots` 和精确文件 `read_paths`。每次读取和续接都核对该项目范围。接收端与 Runner 工作流仍执行其已部署的授权检查。 |
+| [站点模板](../config/read-site.example.json) | 保留默认值，复用安装目录的 `.private/x11/session/client.json` 和现有配对。 |
+| [项目模板](../config/read-project.example.json) | 设置项目 `id`、绝对路径 `state_dir` 和授权目录 `read_roots` 或精确文件 `read_paths`。仅授权单个文件时保留 `read_roots: []`。 |
 
-剪切板复用安装目录的 `.private/x11/session/client.json` 及现有配对。Runner 使用兼容的
-ETX Secure Read 工作流。该工作流接受 `request_id`、`resource_type=user_requested_file`、
-`resource_id`、`include_assets`、`explicit_user_request`，按请求号标识 Run，
-上传 `etx-secure-read-<Run ID>` 加密 Artifact，并在原 Run 提供 `CIPHERTEXT_SHA256`。
+`plan` 只做本地检查。`read` 返回请求号、本地文件路径、字节数、SHA256 和回执路径。使用原配置和 `resume` 查询已有请求，不会切换其通道。支持普通 UTF-8 文本。默认不自动分流。
 
-```powershell
-python C:/path/to/etx-clipboard-bridge/etx_bridge.py --site C:/private/read-site.json --project C:/project/bridge-project.json read /nfs/replace-me/project/sample.txt --transport 剪切板
-python C:/path/to/etx-clipboard-bridge/etx_bridge.py --site C:/private/read-site.json --project C:/project/bridge-project.json resume <原请求号>
-```
+<details>
+<summary>仅当用户明确指定其他通道时展开</summary>
 
-`plan` 只查看选路。单文件默认混合模式，可显式传 `Runner`、`剪切板`
-（兼容 `x11` 和 `剪贴板`）或 `offline`。小文本优先剪切板，预计至少
-4 MiB 或 PDF/Office 走可用的 Runner。用 `--expected-bytes` 提供已知大小。
-只有确认剪切板尚未发送且符合分流条件时才切换。出错时保留原请求号并执行 `resume`。
-Runner 查原 Run，剪切板按原请求取结果，两路都核对本地结果长度与 SHA256。
-读取输出是 JSON，含本地文件、原请求号和回执路径。读取链路按文件操作，仿真和波形使用现有入口。
+可显式使用 `--transport hybrid` 或 `--transport runner`。两者都需要按实际用途配置。将私有站点文件的 `runner` 字段从 `null` 替换为含 `repository`、`ref`、`workflow`、`recipient_cert` 及 `recipient_key` 的对象。证书和私钥使用绝对路径。默认从 PATH 查找已登录的 GitHub CLI 和 OpenSSL。
 
 ### 自建 Runner 只读入口
 
@@ -68,3 +58,5 @@ Linux Runner 需要 Python 3 和 OpenSSL。使用自己的 GitHub 仓库及 self
 Linux 侧接收单个授权的普通文本或 PDF、Office 文件，验证精确 NFS 路径并持共享读锁。
 工作流按原请求号产生 Run，在 GitHub 返回加密结果和密文摘要。本机用原请求 `resume` 回查。
 安装和现场确认使用无业务数据的合成文件。站点身份资料和实际授权配置进入用户自己的私有目录。
+
+</details>

@@ -46,48 +46,129 @@ function Set-EtxQueueState {
     $Lease.Phase = $Phase
     try {
         Write-EtxQueueJson $Lease.StatePath @{version=1; pid=$PID; kind=$Lease.Kind;
-            phase=$Phase; not_sent=($Phase -in @('waiting_queue','waiting_active_transfer','ready','not_sent'));
+            phase=$Phase; not_sent=($Phase -in @('waiting_queue','waiting_cooldown','waiting_active_transfer','ready','not_sent'));
             error=$ErrorCode; retry_after_seconds=$Lease.RetryAfterSeconds; queue_wait_seconds=[Math]::Round($Lease.WaitSeconds,6);
             elapsed_seconds=[Math]::Round($Lease.Watch.Elapsed.TotalSeconds,6);
             check_seconds=$Lease.CheckSeconds; mean_service_seconds=$Lease.MeanSeconds;
+            recovery_probe=$Lease.RecoveryProbe;
             checks=$Lease.Checks; not_sent_retries=$Lease.NotSentRetries;
             updated_at=[DateTime]::UtcNow.ToString('o')}
     }
     catch { Write-Verbose ('Queue telemetry unavailable: ' + $_.Exception.GetType().Name) }
 }
 
-function Assert-EtxChannelReady {
-    param([object]$Lease)
-    $path = Join-Path $Lease.StatsRoot 'channel-health.json'
-    if (-not (Test-Path -LiteralPath $path)) { return }
-    $item = Get-Item -LiteralPath $path -Force
-    if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.Length -gt 4096) {
-        throw 'ETX_CHANNEL_HEALTH_INVALID'
+function Get-EtxDesktopQueueRoot {
+    param([string]$Root)
+    # The shared folder contains no requests, credentials, or clipboard text.
+    $link = Join-Path $Root '.private\x11\session\desktop.json'
+    if (-not (Test-Path -LiteralPath $link)) { return (Join-Path $Root '.work\x11\transport-queue') }
+    $item = Get-Item -LiteralPath $link -Force
+    if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.Length -gt 1024) {
+        throw 'ETX_DESKTOP_CONFIG_INVALID'
     }
-    $saved = Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json
-    if ($saved.version -ne 1) { throw 'ETX_CHANNEL_HEALTH_INVALID' }
-    $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()/1000.0
-    $Lease.RetryAfterSeconds = [Math]::Max(0,[Math]::Ceiling($saved.not_before-$now))
-    if ($Lease.RetryAfterSeconds -gt 0) { throw 'ETX_CHANNEL_COOLDOWN' }
+    $config = Get-Content -LiteralPath $link -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($config.version -ne 1 -or $config.owner -isnot [string] -or
+        $config.owner -cnotmatch '^[A-Za-z0-9_-]{1,64}$') { throw 'ETX_DESKTOP_CONFIG_INVALID' }
+    $parent = [IO.Path]::GetDirectoryName($Root)
+    $target = Join-Path (Join-Path $parent $config.owner) '.work\x11\transport-queue'
+    for ($p=$target; $p.Length -gt $parent.Length; $p=[IO.Path]::GetDirectoryName($p)) {
+        $dir = Get-Item -LiteralPath $p -Force -ErrorAction Stop
+        if (-not $dir.PSIsContainer -or ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'ETX_DESKTOP_CONFIG_INVALID'
+        }
+    }
+    return $target
+}
+
+function Get-EtxPriorityFile {
+    param([string]$Folder)
+    # Isolate different Windows users and interactive sessions.
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    try {
+        $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
+        return (Join-Path $Folder ('priority-' + $identity.User.Value + '-' + $session + '.json'))
+    }
+    finally { $identity.Dispose() }
+}
+
+function Wait-EtxChannelReady {
+    param([object]$Lease)
+    $path = Join-Path $Lease.DesktopRoot 'channel-health.json'
+    $segment = [Diagnostics.Stopwatch]::StartNew()
+    $baseWait = $Lease.WaitSeconds
+    try {
+        while (Test-Path -LiteralPath $path) {
+            $item = Get-Item -LiteralPath $path -Force
+            if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.Length -gt 4096) {
+                throw 'ETX_CHANNEL_HEALTH_INVALID'
+            }
+            $saved = Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($saved.version -ne 1) { throw 'ETX_CHANNEL_HEALTH_INVALID' }
+            $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()/1000.0
+            $cooldown = $saved.not_before-$now
+            $Lease.RetryAfterSeconds = [Math]::Max(0,[Math]::Ceiling($cooldown))
+            $open = $saved.PSObject.Properties['consecutive_hello_timeouts'] -and
+                $saved.consecutive_hello_timeouts -ge 2
+            if ($cooldown -le 0) {
+                # Only the next real request probes, under the queue mutex.
+                $Lease.RecoveryProbe = [bool]$open
+                return
+            }
+            if ($open) { throw 'ETX_CHANNEL_COOLDOWN' }
+            $remaining = $Lease.TimeoutSeconds-$Lease.Watch.Elapsed.TotalSeconds
+            if ($cooldown -ge $remaining) { throw 'ETX_CHANNEL_COOLDOWN' }
+            $Lease.WaitSeconds = $baseWait + $segment.Elapsed.TotalSeconds
+            $Lease.Checks++
+            Set-EtxQueueState $Lease 'waiting_cooldown'
+            $sleepMs = [Math]::Ceiling(1000*[Math]::Min($cooldown, $Lease.CheckSeconds))
+            Start-Sleep -Milliseconds ([int][Math]::Max(1,$sleepMs))
+        }
+        $Lease.RetryAfterSeconds = 0
+    }
+    finally { $Lease.WaitSeconds = $baseWait + $segment.Elapsed.TotalSeconds }
 }
 
 function Update-EtxChannelHealth {
     param([object]$Lease, [object]$Reply)
     if ($null -eq $Reply) { return }
-    $errorCode = if ($Reply.PSObject.Properties['error']) { [string]$Reply.error } else { '' }
-    $failure = $errorCode -in @('RPC_TIMEOUT_QUERY_SAME_ID','CLIPBOARD_IO_TIMEOUT',
+    $code = if ($Reply.PSObject.Properties['error']) { [string]$Reply.error } else { '' }
+    $Lease.LastError = $code
+    $calls = @()
+    if ($Reply.PSObject.Properties['timings'] -and $Reply.timings.PSObject.Properties['rpc']) {
+        $calls = @($Reply.timings.rpc)
+    }
+    $ioTimeout = $Reply.PSObject.Properties['clipboard_io'] -and $Reply.clipboard_io -and
+        $Reply.clipboard_io.PSObject.Properties['timeout'] -and $Reply.clipboard_io.timeout -eq $true
+    $failure = $ioTimeout -or $code -in @('RPC_TIMEOUT_QUERY_SAME_ID','CLIPBOARD_IO_TIMEOUT',
         'CLIPBOARD_IO_PROCESS_EXITED','CLIPBOARD_OPEN_BUSY')
-    $healthy = $Reply.PSObject.Properties['ok'] -and $Reply.ok -eq $true
-    if (-not $healthy -and $Reply.PSObject.Properties['timings'] -and $Reply.timings.PSObject.Properties['rpc']) {
-        $healthy = @($Reply.timings.rpc | Where-Object verify_seconds -gt 0).Count -gt 0
+    $authenticated = @($calls | Where-Object {
+        $_ -and $_.PSObject.Properties['authenticated_reply'] -and $_.authenticated_reply -eq $true
+    }).Count -gt 0
+    $healthy = $authenticated -or ($Reply.PSObject.Properties['ok'] -and $Reply.ok -eq $true)
+    if (-not ($failure -or $healthy)) { return }
+
+    $path = Join-Path $Lease.DesktopRoot 'channel-health.json'
+    $count = 0
+    if (-not $healthy -and (Test-Path -LiteralPath $path)) {
+        $prev = Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($prev.PSObject.Properties['consecutive_hello_timeouts']) {
+            $count = [Math]::Max(0,[int]$prev.consecutive_hello_timeouts)
+        }
     }
-    if ($failure -or $healthy) {
-        $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()/1000.0
-        Write-EtxQueueJson (Join-Path $Lease.StatsRoot 'channel-health.json') @{
-            version=1; not_before=$(if ($failure) {$now+30} else {0});
-            error=$(if ($failure) {$errorCode} else {''}); updated_at=$now}
+    if ($code -ceq 'RPC_TIMEOUT_QUERY_SAME_ID' -and $calls.Count -gt 0 -and
+        $calls[-1].op -ceq 'hello' -and $calls[-1].response_reads -ge 20 -and
+        $Reply.PSObject.Properties['clipboard_io'] -and $Reply.clipboard_io -and
+        $Reply.clipboard_io.PSObject.Properties['timeout'] -and $Reply.clipboard_io.timeout -eq $false) {
+        $count++
     }
-    $Lease.LastError = $errorCode
+    # Fail fast while open. Back off further on a failed recovery handshake.
+    $delay = if ($count -ge 3) {300} elseif ($count -ge 2) {120} elseif ($failure) {30} else {0}
+    $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()/1000.0
+    Write-EtxQueueJson $path @{
+        version=1; not_before=$(if ($delay) {$now+$delay} else {0});
+        error=$(if ($failure) {$code} else {''});
+        consecutive_hello_timeouts=$count; suspected_proxy_deadlock=($count -ge 2);
+        updated_at=$now}
 }
 
 function Wait-EtxQueueMutex {
@@ -156,6 +237,7 @@ function Enter-EtxQueue {
     if (-not $StatePath) { $StatePath = Join-Path $folder ('last-' + $PID + '.json') }
     $profile = Get-EtxQueueProfile $folder $Kind
     $lease = [pscustomobject]@{Mutex=[Threading.Mutex]::new($false,$QueueName); Held=$false;
+        DesktopRoot=$folder; RecoveryProbe=$false; PriorityFile='';
         StatsRoot=$folder; Kind=$Kind; StatePath=$StatePath; TimeoutSeconds=$TimeoutSeconds;
         PacketName=$PacketName; Watch=[Diagnostics.Stopwatch]::StartNew(); WaitSeconds=0.0;
         CheckSeconds=$profile.CheckSeconds; MeanSeconds=$profile.MeanSeconds; Checks=0;
@@ -164,7 +246,12 @@ function Enter-EtxQueue {
         Set-EtxQueueState $lease 'waiting_queue'
         Wait-EtxQueueMutex $lease $lease.Mutex 'waiting_queue'
         $lease.Held = $true
-        Assert-EtxChannelReady $lease
+        $lease.DesktopRoot = Get-EtxDesktopQueueRoot $Root
+        if ($lease.DesktopRoot -ne $folder -and (Test-Path -LiteralPath (Join-Path $lease.DesktopRoot 'paused.json'))) {
+            throw 'ETX_CHANNEL_PAUSED_FOR_RECOVERY'
+        }
+        $lease.PriorityFile = Get-EtxPriorityFile $lease.DesktopRoot
+        Wait-EtxChannelReady $lease
         Wait-EtxPacketIdle $lease
         Set-EtxQueueState $lease 'ready'
         return $lease

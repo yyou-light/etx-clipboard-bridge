@@ -555,10 +555,30 @@ class CryptoAndExchangeTests(unittest.TestCase):
                 self.assertEqual(client.session,uid(40))
                 self.assertEqual(len(board.requests),2)
                 self.assertEqual(board.requests[0]['id'],board.requests[1]['id'])
-                self.assertGreaterEqual(board.requests[1]['issued']-board.requests[0]['issued'],30)
-                self.assertIsNone(board.value)
+                self.assertLess(clock.now()-1000,1)
+                self.assertEqual(client.protocol_retries,1)
+                self.assertEqual(client.user_priority_wait_seconds,0)
+                self.assertEqual(board.value,None if baseline==old_reply else baseline)
                 self.assertTrue(client.clipboard_restored)
-                self.assertTrue(client.protocol_baseline_recovered)
+
+    def test_shared_outgoing_ledger_scoped_to_certificates(self):
+        with temporary_directory() as tmp:
+            folder=Path(tmp).resolve()/'transport-queue'
+            folder.mkdir()
+            def connected(index,peer):
+                parent=folder/str(index)
+                parent.mkdir()
+                client=Client({'signer_cert':str(self.root/'client.pem'),
+                    'signer_key':str(self.root/'client.key'),'server_cert':str(self.root/(peer+'.pem')),
+                    'openssl':self.openssl,'connection_state':str(parent/'connection.json')},object())
+                client.use_desktop(folder/'priority-test.json')
+                return client
+            first=connected(1,'server')
+            wire=first.crypto.seal(request(uid(1),'status',{},now=time.time()))
+            first.remember_protocol_frame(wire)
+            connected(2,'server').verify_protocol_baseline(wire.replace(MAGIC,MAGIC_CRLF,1),None)
+            with self.assertRaises(Rejected):
+                connected(3,'stranger').verify_protocol_baseline(wire,None)
 
     def test_maximum_chunk_crypto_roundtrip(self):
         client,server=self.crypt('client','server'),self.crypt('server','client')
@@ -610,6 +630,8 @@ class InterruptionRetryTests(FileFixture,unittest.TestCase):
             writes=[]
             read_times=[]
             def sequence(board):return board.generation
+            def protocol_header(board,seq):
+                return board.sequence()==seq and is_frame(board.value)
             def user_copy(board,value):
                 board.value=value
                 board.generation+=1
@@ -667,6 +689,132 @@ class InterruptionRetryTests(FileFixture,unittest.TestCase):
 
     def submit(self):
         return self.client.call('submit_simmer',{'request_id':uid(500)},uid(501))
+
+    def test_protocol_change_preserves_an_active_deadline_and_recopy_restarts(self):
+        client=self.client
+        self.board.user_copy('user')
+        client._note_user()
+        self.clock.events=[(1010,MAGIC_CRLF+'pending')]
+        client._respect_user_priority()
+        self.assertAlmostEqual(self.clock.now(),1030,places=4)
+        self.assertEqual(self.board.read_times,[])
+        self.board.user_copy('user')
+        client.copy_age=lambda seq:self.clock.now()-1042
+        self.clock.events=[(1040,MAGIC+'pending'),(1042,'user')]
+        client._respect_user_priority()
+        self.assertAlmostEqual(self.clock.now(),1072,places=4)
+        self.assertEqual(self.board.read_times,[])
+
+    def test_bounded_native_prefix_and_delayed_render(self):
+        import ctypes
+        from unittest.mock import Mock
+        board=session_client.Clipboard.__new__(session_client.Clipboard)
+        board.user=Mock()
+        board.kernel=Mock()
+        board.opened=contextlib.nullcontext
+        board.user.GetClipboardSequenceNumber.return_value=4
+        board.user.IsClipboardFormatAvailable.return_value=True
+        for text,valid in [(MAGIC+'xyz',True),(MAGIC_CRLF+'xyz',True),
+                           ('x'+MAGIC,False),(MAGIC.strip(),False),('ordinary',False)]:
+            data=ctypes.create_string_buffer(text.encode('utf-16-le'))
+            board.kernel.GlobalSize.return_value=ctypes.sizeof(data)
+            board.kernel.GlobalLock.return_value=ctypes.addressof(data)
+            with patch.object(ctypes,'string_at',wraps=ctypes.string_at) as read:
+                self.assertIs(board.protocol_header(4),valid)
+                self.assertLessEqual(read.call_args.args[1],len(MAGIC_CRLF)*2)
+        self.assertFalse(board.protocol_header(3))
+        board.user.IsClipboardFormatAvailable.return_value=False
+        self.assertFalse(board.protocol_header(4))
+
+    def test_busy_header_probe_recovers_without_quiet_window(self):
+        self.client.user_priority.owned(self.board.sequence())
+        self.board.user_copy(MAGIC+'frame')
+        with patch.object(self.board,'protocol_header',side_effect=[Rejected('CLIPBOARD_USER_CHANGED'),True]):
+            self.client._respect_user_priority()
+        self.assertAlmostEqual(self.clock.now(),1000.05)
+
+    def test_header_only_never_authorizes_writing(self):
+        self.client.user_priority.owned(self.board.sequence())
+        self.board.user_copy(MAGIC_CRLF+'corrupt')
+        with self.assertRaises(Rejected):
+            self.submit()
+        self.assertEqual(self.board.writes,[])
+        self.assertEqual(self.clock.now(),1000)
+        self.assertEqual(self.board.value,MAGIC_CRLF+'corrupt')
+
+    def test_header_must_be_at_start_and_terminated(self):
+        self.client.user_priority.owned(self.board.sequence())
+        for value in ['log '+MAGIC+'x',MAGIC.strip()+'x','same','same']:
+            before=self.clock.now()
+            self.board.user_copy(value)
+            self.submit()
+            self.assertAlmostEqual(self.clock.now()-before,30,places=4)
+            self.assertEqual(self.board.value,value)
+
+    def test_change_age_and_fallback(self):
+        import clipboard_clock as cc
+        self.client.user_priority.owned(self.board.sequence())
+        for elapsed,expected in [(11,19),(120,0),(None,30)]:
+            before=self.clock.now()
+            self.board.user_copy('user clipboard')
+            self.client.copy_age=lambda seq:elapsed
+            self.submit()
+            self.assertAlmostEqual(self.clock.now()-before,expected,places=4)
+        tick=time.monotonic()-5
+        self.assertIsNone(cc._age(cc._SLOT.pack(1,tick,2),1))
+        self.assertIsNone(cc._age(cc._SLOT.pack(1,tick,1),2))
+        self.assertIsNone(cc._age(cc._SLOT.pack(1,tick+60,1),1))
+        self.assertAlmostEqual(cc._age(cc._SLOT.pack(1,tick,1),1),5,places=1)
+
+    def test_protocol_header_to_verified_reply_between_clients(self):
+        shared=self.root/'priority.json'
+        self.client.user_priority=session_client.SharedUserPriority(shared,self.clock.now)
+        self.client.user_priority.owned(self.board.sequence())
+        replies=[]
+        original=self.board.write
+        def capture(*args,**kwargs):
+            original(*args,**kwargs)
+            replies.append(self.board.value)
+        self.board.write=capture
+        self.submit()
+        for header in [MAGIC,MAGIC_CRLF]:
+            self.board.user_copy(replies[0].replace(MAGIC,header,1))
+            self.client.user_priority=session_client.SharedUserPriority(shared,self.clock.now)
+            self.submit()
+            self.assertTrue(self.client.protocol_baseline_recovered)
+            self.assertEqual(self.client.protocol_changes,1)
+            self.assertEqual(self.client.user_priority_wait_seconds,0)
+        self.assert_same_operation()
+
+    def test_protocol_retries_bounded_wrong_request_hash(self):
+        original=self.board.write
+        def stale(*args,**kwargs):
+            original(*args,**kwargs)
+            response=self.client.crypto.open(self.board.value)
+            response.update(request_sha256='0'*64)
+            self.board.user_copy(self.client.crypto.seal(response))
+        self.board.write=stale
+        with self.assertRaisesRegex(Rejected,'CLIPBOARD_PROTOCOL_CHANGED'):
+            self.submit()
+        self.assert_same_operation()
+        self.assertEqual(len(self.board.writes),session_client.MAX_PROTOCOL_RETRIES+1)
+        self.assertFalse(self.client.authenticated_reply)
+        self.assertLess(self.clock.now()-1000,1)
+        self.assertEqual(self.board.value,'original user text')
+
+    def test_header_probe_race_rechecks_before_writing(self):
+        original=self.board.protocol_header
+        def racing(seq):
+            result=original(seq)
+            if result:
+                self.board.user_copy('copied during check')
+            return result
+        self.board.protocol_header=racing
+        self.client.user_priority.owned(self.board.sequence())
+        self.board.user_copy(MAGIC+'x')
+        self.submit()
+        self.assertAlmostEqual(self.board.writes[0][0],1030,places=4)
+        self.assertEqual(self.board.value,'copied during check')
 
     def assert_same_operation(self):
         messages=[message for _,message in self.board.writes]
