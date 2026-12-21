@@ -52,7 +52,7 @@
     "templates/runner/secure_read.py": "9ddd35942959455d8563e207170503b9a85c727a1676e0dc0e05382c076d1e38",
     "tests/helpers.py": "d6ed1715c6feddba896d40d87d995fe80409d52136849760904dff238433a773",
     "tests/test_bridge_read.py": "e9e8830090d666c7852e7ac2287a42dc7b70f3c3bae4559a6a3a3df4607fe35b",
-    "tests/test_confluence.py": "e5e45edb3d2f9ae4a7d52c4d4b4a8075531be7c3cc1caadc547a8dc8e6ed35a6",
+    "tests/test_confluence.py": "5dcfd0752cfe606c8b63712b0d61b40e82efabb273e83ed133992b638367f1de",
     "tests/test_control.py": "882080224649eafbe985cd9308884d7f0eef31d5feb0b39815ae6dfdb08cdbef",
     "tests/test_endpoint_lifecycle.py": "bd4c5d49109929e704d7322640912442170e846a6f3f2bd0ccc094194f5ac711",
     "tests/test_large_text.py": "79d8d0ac751cb394e41c4dada47160db07086c8d09efd6a140af6590b528e80b",

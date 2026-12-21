@@ -283,6 +283,8 @@ class TransportTests(unittest.TestCase):
             site = demo_site()
             site['remote']['queue_root'] = str(root)
             output = root / 'jobs' / rid / 'output'
+            # The real queue creates this directory before starting the signed job.
+            output.mkdir(mode=0o700, parents=True)
             config = root / 'server-control-online.json'
             config.write_bytes(canonical(CONFIG))
             page = dict(id='123', type='page', status='current', title='Example', space=dict(key='TEST'),
