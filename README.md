@@ -2,7 +2,7 @@
 
 让 Windows 上的 AI 通过现有的 ETX 图形桌面，读取 Linux 工程文件、上传授权的修改，并按需使用站点已有的仿真和波形工具。保持 ETX 登录，开启双向文本剪切板同步即可通信。
 
-**[打开安装指南](docs/QUICKSTART.md)** · [运维与排错](docs/OPERATIONS.md) · [架构](docs/ARCHITECTURE.md)
+**[打开安装指南](docs/QUICKSTART.md)** · [AI 交接](docs/AI_HANDOFF.md) · [更新日志](CHANGELOG.md) · [运维与排错](docs/OPERATIONS.md) · [架构](docs/ARCHITECTURE.md)
 
 默认使用 **离线纯剪切板模式**。新任务只走剪切板，通道忙、文件不支持或发送失败时不会自动切换。超时后保留原请求号，使用 `resume` 继续查询。
 
@@ -14,9 +14,22 @@
 | --- | --- |
 | 首次使用 | Windows 生成个人包 → ETX 解压并启动接收器 → Windows 核对指纹和版本 → 回读文件 |
 | 升级已有安装 | 两端备份并使用同一份公开包，重载接收器，保留原身份和任务 |
-| 日常读取 | 保持图形 ETX 在线即可，无需启动 Worker |
+| 日常文件读取 | 保持图形 ETX 在线即可，无需启动 Worker |
+| Confluence 图文读取 | 需在 ETX 单独启用并有一路空闲 Worker，见 [AI 交接与验收](docs/AI_HANDOFF.md) |
 
-## 本次剪切板更新
+## 0.4.0 新增 Confluence 图文读取
+
+通过剪切板读取指定 Confluence Data Center 页面的正文、表格和同页内嵌图片，生成本地图文预览。复读会核对页面和附件版本，只传变化的内容。图片按 SHA256 校验，大包可以分块续传。该功能默认关闭。
+
+完成[站点配置](docs/AI_HANDOFF.md#etx-端启用)后，在 Windows 安装目录运行以下命令，将示例 ID 换成已授权的页面 ID。
+
+```powershell
+python -B -X utf8 clients/confluence_read.py read 123
+```
+
+收到 `ready=true` 后查看 `preview` 指向的本地 HTML。若请求未完成，用 `python -B -X utf8 clients/confluence_read.py resume <request_id>` 继续查询原请求。
+
+## 剪切板保护
 
 - 识别已有协议帧，任务正常交接不再额外等待 30 秒。签名、请求号和摘要校验继续生效。
 - 用户复制后保留 30 秒保护，再次复制重新计时。经用户明确同意可开启本机计时器，空闲时只记录最新变化序号和时间。

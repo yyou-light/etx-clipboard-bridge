@@ -15,6 +15,7 @@ from session_protocol import Rejected, require, keys, identifier, sha, digest, c
 from session_files import Files, private_directory, file_lock, atomic_json
 from session_worker import Worker
 from session_jobs import job_argv
+import confluence
 
 
 class ControlWorker(Worker):
@@ -66,7 +67,8 @@ class ControlWorker(Worker):
             values.append(item)
         return {'workers':values,'control':{'activation_pending':not self.active(),
             'install_root':str(self.install),'job_sha256':self.job_sha,'config_sha256':self.config_sha,
-            'wave_fsdbs':self.config['wave_fsdbs'],'max_workers':5}}
+            'wave_fsdbs':self.config['wave_fsdbs'],'max_workers':5,
+            'confluence_read':confluence.capability(self.install,self.config)}}
 
     def status_many(self,args):
         keys(args,('request_ids',));ids=args['request_ids']
@@ -84,9 +86,11 @@ class ControlWorker(Worker):
         keys(args,('request_id','worker_id','profile','kind','options','command_box','launcher_sha256'))
         rid=identifier(args['request_id']);identifier(args['worker_id'])
         require(re.fullmatch('work0[1-5]',args['profile']) is not None,'BAD_WORKER_PROFILE')
-        require(args['kind'] in ('selftest','wave','wave_probe'),'JOB_KIND_REJECTED')
+        require(args['kind'] in ('selftest','wave','wave_probe',confluence.KIND),'JOB_KIND_REJECTED')
         options=args['options']
-        if args['kind']=='selftest':
+        if args['kind']==confluence.KIND:
+            confluence.authorize(options,self.install,self.config)
+        elif args['kind']=='selftest':
             keys(options,('hold_seconds',))
             require(type(options['hold_seconds']) is int and options['hold_seconds'] in (1,30,90),
                 'SELFTEST_OPTIONS_REJECTED')
@@ -127,10 +131,18 @@ class ControlWorker(Worker):
                 return dict(self.queue.snapshot(rid),created=created,kind=args['kind'])
 
     def task_result(self,args):
-        keys(args,('request_id',));rid=identifier(args['request_id'])
+        part='confluence_part' in args
+        keys(args,('request_id','confluence_part','delta_sha256') if part else ('request_id',))
+        rid=identifier(args['request_id'])
         path=self.state/(rid+'.task.json')
         require(path.exists(),'REQUEST_NOT_FOUND')
         meta=Files.meta(path);state=self.queue.snapshot(rid)
+        spec=meta['specification']
+        if spec['kind']==confluence.KIND:
+            confluence.authorize(spec['options'],self.install,self.config)
+            require(spec['request_id']==rid and state.get('worker_id')==spec['worker_id']
+                and Path(meta['result'])==self.queue.job(rid)/'output/task-result.json',
+                'CONFLUENCE_JOB_IDENTITY')
         if state['state'] not in self.module.TERMINAL:
             return dict(state,ready=False)
         result=Path(meta['result'])
@@ -138,7 +150,26 @@ class ControlWorker(Worker):
         data,_=self.result_files.read(result,196608)
         value=json.loads(data)
         require(value.get('request_id')==rid,'TASK_RESULT_IDENTITY_MISMATCH')
+        if part:
+            return self.confluence_part(args,spec,state,result.parent,value)
         return dict(state,ready=True,bytes=len(data),sha256=digest(data),payload=value)
+
+    def confluence_part(self,args,spec,state,output,value):
+        size=value.get('delta_bytes')
+        offset=args['confluence_part']
+        require(spec['kind']==value.get('kind')==confluence.KIND and state.get('exit_code')==0
+            and value.get('result')=='PASS' and 'inline_delta' not in value
+            and value.get('page_id')==spec['options']['page_id']
+            and value.get('options_sha256')==digest(canonical(spec['options']))
+            and value.get('delta_sha256')==sha(args['delta_sha256'])
+            and type(size) is int and confluence.INLINE<size<=confluence.DELTA_MAX
+            and type(offset) is int and 0<=offset<size and offset%confluence.PART==0,
+            'CONFLUENCE_PART_REJECTED')
+        path=output/('page-%08d.part'%offset)
+        raw,_=self.result_files.read(path,confluence.PART)
+        require(len(raw)==min(size-offset,confluence.PART) and raw.isascii(),'CONFLUENCE_PART_INVALID')
+        return dict(request_id=args['request_id'],offset=offset,total=size,sha256=digest(raw),
+            delta_sha256=value['delta_sha256'],data=raw.decode('ascii'))
 
     def release_selftests(self,args):
         self.require_active();keys(args,('request_ids',));ids=args['request_ids']
@@ -453,5 +484,3 @@ class ControlWorker(Worker):
         for sig in (signal.SIGINT,signal.SIGTERM,signal.SIGHUP):signal.signal(sig,stop)
         self.module.command_worker(queue,profile,self.lock_root,
             lambda:self.module.simulation_access(self.lock_root),lambda:stopping[0])
-
-

@@ -1,4 +1,4 @@
-"""Fixed signed self-test and read-only wave jobs; no user command execution."""
+"""Fixed signed self-test, wave and Confluence read jobs; no user command execution."""
 import hashlib
 import importlib.util
 import json
@@ -49,12 +49,15 @@ def ordinary(path, limit=524288):
 
 
 def job_argv(root, job_sha256, config_sha256, kind, request_id, profile, options):
-    check(kind in ('selftest','wave','wave_probe'),'JOB_KIND_REJECTED')
+    check(kind in ('selftest','wave','wave_probe','confluence_read_page'),'JOB_KIND_REJECTED')
     check(re.fullmatch('[0-9a-f]{32}',request_id) is not None and
         re.fullmatch('work0[1-5]',profile) is not None,'JOB_ID_REJECTED')
     for value in (job_sha256,config_sha256):
         check(re.fullmatch('[0-9a-f]{64}',value) is not None,'JOB_HASH_REJECTED')
     spec={'kind':kind,'request_id':request_id,'profile':profile,'options':options}
+    if kind=='confluence_read_page':
+        from site_config import release_files
+        spec['reader_sha256']=release_files()['etx/confluence.py']
     path=PurePosixPath(root)
     return [deployment_site()['remote']['python'],'-B','-c',JOB_LOADER,
         str(path/'etx/session_jobs.py'),job_sha256,
@@ -215,7 +218,10 @@ def main():
     config_raw=ordinary(config_path).read_bytes()
     check(digest(config_raw)==expected,'JOB_CONFIGURATION_CHANGED')
     config=json.loads(config_raw);spec=json.loads(spec_text)
-    check(set(spec)=={'kind','request_id','profile','options'},'JOB_FIELDS_REJECTED')
+    fields={'kind','request_id','profile','options'}
+    if spec.get('kind')=='confluence_read_page':
+        fields.add('reader_sha256')
+    check(set(spec)==fields,'JOB_FIELDS_REJECTED')
     check(os.environ.get('ETX_SIM_REQUEST_ID')==spec['request_id'],'JOB_OWNER_MISMATCH')
     output=Path(os.environ['ETX_SIM_OUTPUT_DIR'])
     check(output==Path(deployment_site()['remote']['queue_root'])/'jobs'/spec['request_id']/'output',
@@ -225,6 +231,14 @@ def main():
     try:
         if spec['kind']=='selftest':
             result=selftest(spec['options'],output,spec['request_id'],spec['profile'])
+        elif spec['kind']=='confluence_read_page':
+            # Pin the exact module bytes selected by the signed launcher.
+            path=ordinary(Path(__file__).with_name('confluence.py'))
+            source=path.read_bytes()
+            check(digest(source)==spec['reader_sha256'],'CONFLUENCE_MODULE_CHANGED')
+            reader={'__name__':'confluence_job','__file__':str(path)}
+            exec(compile(source,str(path),'exec'),reader)
+            result=reader['task'](Path(config_path).parent,config,spec['options'],spec['request_id'],output)
         elif spec['kind']=='wave':
             sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'worker-runtime'))
             result=wave(config,spec['options'],output,spec['request_id'])
@@ -236,7 +250,11 @@ def main():
         check(len(raw)<=MAX_RESULT,'WAVE_RESULT_SIZE_LIMIT')
     except Exception as exc:
         # No stderr, environment or license strings cross the clipboard.
-        error=str(exc) if re.fullmatch('[A-Z][A-Z0-9_]{1,100}',str(exc)) else type(exc).__name__
+        if spec['kind']=='confluence_read_page':
+            from session_protocol import Rejected
+            error=exc.code if isinstance(exc,Rejected) else 'CONFLUENCE_READ_FAILED'
+        else:
+            error=str(exc) if re.fullmatch('[A-Z][A-Z0-9_]{1,100}',str(exc)) else type(exc).__name__
         result={'kind':spec['kind'],'request_id':spec['request_id'],'result':'FAIL','error':error}
         raw=canonical(result)
     temporary=result_path.with_suffix('.pending');temporary.write_bytes(raw);os.replace(temporary,result_path)

@@ -1,6 +1,7 @@
 # ETX Clipboard Bridge working rules
 
 - Read [the installation guide](docs/QUICKSTART.md) first. Identify fresh installation, upgrade or restart. Prefer existing configuration and identities.
+- For Confluence requests, follow [the AI handoff](docs/AI_HANDOFF.md) and [changelog](CHANGELOG.md). This optional read-only feature is disabled by default. Use `clients/confluence_read.py read <page_id>` only for an explicitly requested page covered by the ETX site policy. Use `resume <request_id>` on interruption or an uncertain dispatch. Never request the token in chat, broaden the page list automatically, fetch external links or publish local snapshots.
 - All new tasks default to offline clipboard only. Unless the user explicitly asks for another transport, show only clipboard instructions, never suggest or configure a fallback, and report unsupported operations without switching channels.
 - For single-file text reads, use `etx_bridge.py` with the authorized site and project and `--transport offline`. Follow `resume` with the original request ID and configuration. Other clipboard actions retain their existing entry points.
 - For installation acceptance use `scripts/start.py verify` and a single authorized small UTF-8 file. Match the source, receipt and downloaded SHA256. Never send the personal setup ZIP to a public repository.

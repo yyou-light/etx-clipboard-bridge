@@ -1,5 +1,11 @@
 # 版本基线与验收
 
+## 0.4.0（2026-12-21）
+
+新增可选的 Confluence Data Center 页面与图片读取。保留默认离线剪切板通道，授权配置和凭据只留在 ETX。详见[更新日志](../CHANGELOG.md)和 [AI 交接](AI_HANDOFF.md)。
+
+合成测试覆盖授权范围、同页引用、增量缓存、4 MiB 图片分块、损坏分块恢复、请求身份、版本变化和不确定派单恢复。发布检查使用 `python scripts/build_release.py --check`，全量测试使用 `python -B -m unittest discover -s tests -v`。公开版尚需各站点按交接指南完成双端版本和真实页面验收。
+
 ## 主分支单文件读取（2026-11-23）
 
 单文件通过 `etx_bridge.py` 读取。站点配置选择剪切板和可选 Runner，调用工程配置自己的读取范围与回执目录。用 `resume` 按原请求号回查。[配置和自建 Runner 模板](CONFIGURATION.md#单文件读取) · [路由和回执](ROUTING.md)

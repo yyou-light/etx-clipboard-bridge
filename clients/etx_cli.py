@@ -476,6 +476,28 @@ class Project:
             'state':'committed','files':len(prepared)}
 
 
+    def seal_worker_command(self,selected,make_argv):
+        module_path=self.root/'worker-runtime/sim_control.py'
+        check(sha(module_path.read_bytes())==release_files()['worker-runtime/sim_control.py'],'LOCAL_WORKER_MODULE_CHANGED')
+        spec=importlib.util.spec_from_file_location('etx_session_project_sim',module_path)
+        module=importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        openssl=self.config_data['openssl']
+        def crypto(args,data=None):
+            result=subprocess.run([openssl,*args],input=data,stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,timeout=30)
+            check(result.returncode==0,'COMMAND_CRYPTO_FAILED')
+            return result.stdout
+        module.openssl=crypto
+        certificate=base64.b64decode(selected['command_certificate'],validate=True)
+        check(len(certificate)<=8192,'BAD_WORKER_CERTIFICATE')
+        recipient=self.requests/'worker-public.pem'
+        recipient.write_bytes(certificate)
+        argv=make_argv(module)
+        box=module.seal_command(self.operation_id,selected['id'],selected['profile'],argv,
+            self.config_data['signer_cert'],self.config_data['signer_key'],recipient)
+        return argv,box
+
     def prepare_submit(self,case,seed,profile=None,worker_id=None,workers=None):
         path=self.requests/'simulation.json'
         specification={'case':case,'seed':seed,'profile':profile,'worker_id':worker_id}
@@ -492,25 +514,8 @@ class Project:
                 (worker_id is None or w['id']==worker_id)]
             check(bool(choices),'NO_MATCHING_IDLE_WORKER')
             selected=sorted(choices,key=lambda w:(w['profile'],w['id']))[0]
-            module_path=self.root/'worker-runtime/sim_control.py'
-            check(sha(module_path.read_bytes())==release_files()['worker-runtime/sim_control.py'],'LOCAL_WORKER_MODULE_CHANGED')
-            spec=importlib.util.spec_from_file_location('etx_session_project_sim',module_path)
-            module=importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
-            openssl=self.config_data['openssl']
-            def crypto(args,data=None):
-                result=subprocess.run([openssl,*args],input=data,stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,timeout=30)
-                check(result.returncode==0,'COMMAND_CRYPTO_FAILED')
-                return result.stdout
-            module.openssl=crypto
-            certificate=base64.b64decode(selected['command_certificate'],validate=True)
-            check(len(certificate)<=8192,'BAD_WORKER_CERTIFICATE')
-            recipient=self.requests/'worker-public.pem'
-            recipient.write_bytes(certificate)
-            argv=module.simmer_argv(case,seed,selected['profile'])
-            box=module.seal_command(self.operation_id,selected['id'],selected['profile'],argv,
-                self.config_data['signer_cert'],self.config_data['signer_key'],recipient)
+            argv,box=self.seal_worker_command(selected,
+                lambda module:module.simmer_argv(case,seed,selected['profile']))
             arguments={'request_id':self.operation_id,'worker_id':selected['id'],
                 'profile':selected['profile'],'case':case,'seed':seed,'waves':True,
                 'launcher_sha256':sha(json_bytes(argv)),'command_box':box}
