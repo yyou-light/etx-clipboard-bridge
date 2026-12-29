@@ -18,7 +18,7 @@ import zipfile
 
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'etx'))
-from site_config import DEFAULT,validate,configure,release_files
+from site_config import DEFAULT,validate,configure,release_files,ensure_private_directory
 
 
 def write(path,value):
@@ -131,7 +131,7 @@ def windows(args, *, readonly_site=None):
 def linux(args):
     if os.name!='posix':raise ValueError('LINUX_REQUIRED')
     import pwd
-    private=ROOT/'.private';private.mkdir(mode=0o700,exist_ok=True)
+    private=ensure_private_directory(ROOT/'.private')
     site_path=private/'site.json'
     if (ROOT/'server-control-online.json').exists():
         raise ValueError('CONFIGURATION_EXISTS: use start.py endpoint; do not reinstall to restart')

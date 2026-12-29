@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 TEST_TEMP=Path.cwd()/'.work/test-etx-clipboard-bridge'
 TEST_TEMP.mkdir(parents=True,exist_ok=True)
 import unittest
@@ -177,6 +178,52 @@ class EndpointTests(unittest.TestCase):
 
 
 class SupervisorTests(unittest.TestCase):
+    def test_slow_endpoint_observed_once_and_stale_heartbeat_rejected(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TEMP) as tmp:
+            config = dict(profile='files-online-v1', state=str(Path(tmp)/'state'), endpoint_id=uid(8))
+            folder = agent.endpoint_status_directory(config)
+            def identity(pid):
+                return dict(pid=pid, start='now', exe='python', cwd='owned')
+            parent = dict(pid=11, process_identity=identity(11), generation=2, child_pid=12,
+                          state='running', endpoint_id=uid(8), updated_at=time.time())
+            child = dict(pid=12, process_identity=identity(12), generation=2, state='ready',
+                         lease_seconds=3600, endpoint_id=uid(8), release=site_config.release_identity(),
+                         heartbeat_at=time.time() - 90)
+            spawn = unittest.mock.Mock()
+            ticks = []
+            def sleep(delay):
+                ticks.append(delay)
+                if len(ticks) == 1:
+                    atomic_json(folder / 'supervisor.json', parent)
+                    atomic_json(folder / 'receiver.json', child)
+                if len(ticks) == 181:
+                    atomic_json(folder / 'receiver.json', dict(child, heartbeat_at=time.time()))
+            result = agent.start_files(config, 'unused', popen=spawn, inspect=identity,
+                                       sleep=sleep, attempts=720)
+            self.assertEqual(result['state'], 'ready')
+            self.assertEqual(len(ticks), 181)
+            spawn.assert_called_once()
+            snap = agent.endpoint_snapshot(folder)
+            snap['receiver']['generation'] += 1
+            self.assertFalse(agent.receiver_ready(config, snap, identity, time.time()))
+
+    def test_supervisor_replacement_only_for_wave_control(self):
+        with patch.object(sys, 'path', [str(BASE/'scripts'), *sys.path]):
+            import start
+        cfg = dict(endpoint_id=uid(2), wave_enabled=False, allowed_roots=['/srv/demo'])
+        data = json.dumps(cfg).encode()
+        parent = dict(endpoint_id=uid(2), control_sha256=digest(data),
+                      control_scope=agent.control_scope(cfg))
+        self.assertFalse(start.supervisor_change(cfg, data, parent, {}))
+        changed = dict(cfg, wave_enabled=True, wave_release='a'*64,
+                       wave_root='/srv/store', wave_fsdbs=['/srv/results/run.fsdb'])
+        self.assertTrue(start.supervisor_change(changed, json.dumps(changed).encode(), parent, {}))
+        unsafe = dict(changed, allowed_roots=['/srv'])
+        with self.assertRaisesRegex(ValueError, 'CONFIG_CHANGED_RESTART_REQUIRED'):
+            start.supervisor_change(unsafe, json.dumps(unsafe).encode(), parent, {})
+        with self.assertRaisesRegex(ValueError, 'ENDPOINT_PROCESS_CHANGED'):
+            start.supervisor_change(cfg, data, dict(parent, endpoint_id=uid(3)), {})
+
     def test_start_reuses_verified_live_processes_without_spawning(self):
         with tempfile.TemporaryDirectory(dir=TEST_TEMP) as tmp:
             state=private_directory(Path(tmp)/'state')
@@ -184,8 +231,9 @@ class SupervisorTests(unittest.TestCase):
             folder=agent.endpoint_status_directory(config)
             def process(pid):return {'pid':pid,'start':'unchanged','exe':'python','cwd':'owned'}
             atomic_json(folder/'supervisor.json',{'state':'running','pid':10,'child_pid':11,
+                'endpoint_id':uid(9),'updated_at':time.time(),
                 'generation':3,'process_identity':process(10)})
-            atomic_json(folder/'receiver.json',{'state':'ready','pid':11,'generation':3,
+            atomic_json(folder/'receiver.json',{'state':'ready','pid':11,'generation':3,'heartbeat_at':time.time(),
                 'endpoint_id':uid(9),'lease_seconds':3600,'process_identity':process(11),
                 'release':site_config.release_identity()})
             with patch.object(agent.subprocess if hasattr(agent,'subprocess') else subprocess,'Popen') as spawn:
@@ -203,8 +251,9 @@ class SupervisorTests(unittest.TestCase):
 
             def publish(pid, generation, release=None):
                 atomic_json(folder/'supervisor.json', {'state': 'running', 'pid': 10,
+                    'endpoint_id': uid(9), 'updated_at': time.time(),
                     'child_pid': pid, 'generation': generation, 'process_identity': process(10)})
-                atomic_json(folder/'receiver.json', {'state': 'ready', 'pid': pid,
+                atomic_json(folder/'receiver.json', {'state': 'ready', 'pid': pid, 'heartbeat_at': time.time(),
                     'generation': generation, 'endpoint_id': uid(9), 'lease_seconds': 3600,
                     'process_identity': process(pid), 'release': release})
 

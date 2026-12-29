@@ -28,6 +28,11 @@ class SessionClient(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
         self.client = object.__new__(X11Client)
+        self.client.root = self.root
+        peer = self.root / '.private/x11/session/server-public.pem'
+        peer.parent.mkdir(parents=True)
+        peer.write_bytes(b'synthetic')
+        peer.chmod(0o600)
         self.client.records = self.root / 'requests'
         self.client.records.mkdir()
         self.client.output = self.root
@@ -74,6 +79,9 @@ class SessionClient(unittest.TestCase):
                 self.client.submit('query', OPTIONS)
             queued = self.client.submit('query', OPTIONS)
             self.assertTrue(queued['reused_request'])
+            record = json.loads((self.client.records / (queued['request_id'] + '.json')).read_bytes())
+            self.assertEqual(record['peer_sha256'], digest(b'synthetic'))
+            self.assertEqual(record['bridge_release'], site_config.release_identity())
             self.assertEqual(rpc.call_count, 2)
             self.assertEqual(rpc.call_args.args[2]['owner'], OWNER)
 

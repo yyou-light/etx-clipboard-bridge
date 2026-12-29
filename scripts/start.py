@@ -7,7 +7,6 @@ import os
 from pathlib import Path
 import signal
 import socket
-import subprocess
 import sys
 import time
 import uuid
@@ -18,15 +17,39 @@ from site_config import site,configure,release_identity
 from configure import verify_release,write
 
 
+def supervisor_change(config, before, parent, child):
+    """Use a new supervisor for a changed wave control file or a legacy upgrade."""
+    from session_agent import control_scope
+    if parent.get('endpoint_id') != config['endpoint_id']:
+        raise ValueError('ENDPOINT_PROCESS_CHANGED')
+    if 'control_sha256' not in parent:
+        # Older supervisors cannot adopt a new control baseline.
+        return child.get('release') != release_identity() or child.get('wave_native') != native_id()
+    if parent['control_sha256'] == hashlib.sha256(before).hexdigest():
+        return False
+    if parent.get('control_scope') != control_scope(config):
+        raise ValueError('CONFIG_CHANGED_RESTART_REQUIRED')
+    return True
+
+
+def native_id():
+    from site_config import wave_settings_id
+    settings = site(required=True)
+    return wave_settings_id(settings) if 'native' in settings['wave'] else None
+
+
 def endpoint(reload=False):
     if os.name!='posix' or not os.environ.get('DISPLAY'):raise ValueError('USE_AN_EXISTING_GRAPHICAL_ETX_TERMINAL')
     from session_runner_pause import identity,same_process
     from session_files import Files,file_lock
-    from session_agent import endpoint_status_directory
-    path=ROOT/'server-control-online.json';before=path.read_bytes();config=json.loads(before)
+    from session_agent import (endpoint_status_directory, endpoint_snapshot, load_config,
+                               process_live, receiver_ready, start_files)
     host=socket.gethostname().split('.')[0];display=os.environ['DISPLAY']
-    status=endpoint_status_directory(config)
     with file_lock(ROOT/'.private/state/restart.lock',timeout=2):
+        path=ROOT/'server-control-online.json'
+        if path.is_symlink():raise ValueError('CONFIG_REJECTED')
+        before=path.read_bytes();config=json.loads(before)
+        status=endpoint_status_directory(config)
         for name in ('supervisor','receiver'):
             report=status/(name+'.json')
             saved=Files.meta(report) if report.exists() else {}
@@ -35,8 +58,20 @@ def endpoint(reload=False):
             if process.get('host') not in (None,host) and 0<=time.time()-stamp<30:
                 raise ValueError('ENDPOINT_ACTIVE_ON_OTHER_HOST')
         changed=config['display']!=display or config['transport_host']!=host
-        if changed:
-            for name,operation in (('supervisor','maintain-files'),('receiver','serve')):
+        replace_parent=False
+        if reload and not changed:
+            config=load_config(path)
+            snapshot=endpoint_snapshot(status)
+            parent=snapshot['supervisor']
+            if process_live(parent,identity) and supervisor_change(config,before,parent,snapshot['receiver']):
+                if not receiver_ready(config,snapshot,identity,time.time()):
+                    raise ValueError('ENDPOINT_NOT_READY_FOR_RELOAD')
+                replace_parent=True
+        if changed or replace_parent:
+            # TERM lets the parent drain its own receiver. Never signal a replacement.
+            targets=(('supervisor','maintain-files'),)
+            if changed:targets+=(('receiver','serve'),)
+            for name,operation in targets:
                 report=status/(name+'.json')
                 saved=Files.meta(report).get('process_identity') if report.exists() else None
                 if not saved:continue
@@ -45,14 +80,19 @@ def endpoint(reload=False):
                     if 0<=time.time()-stamp<30:raise ValueError('ENDPOINT_ACTIVE_ON_OTHER_HOST')
                     continue
                 if not same_process(saved,identity(saved['pid'])):continue
+                if replace_parent and saved!=parent['process_identity']:
+                    raise ValueError('ENDPOINT_PROCESS_CHANGED')
                 argv=(Path('/proc')/str(saved['pid'])/'cmdline').read_bytes().split(b'\0')
-                if str(ROOT/'etx/session_agent.py').encode() not in argv or operation.encode() not in argv or str(path).encode() not in argv:
+                expected=[str(ROOT/'etx/session_agent.py').encode(),operation.encode(),b'--config',str(path).encode()]
+                if (not any(argv[i:i+4]==expected for i in range(len(argv))) or
+                        not same_process(saved,identity(saved['pid'])) or path.read_bytes()!=before):
                     raise ValueError('ENDPOINT_PROCESS_CHANGED')
                 try:os.kill(saved['pid'],signal.SIGTERM)
                 except ProcessLookupError:pass
                 deadline=time.monotonic()+45
                 while same_process(saved,identity(saved['pid'])) and time.monotonic()<deadline:time.sleep(0.2)
                 if same_process(saved,identity(saved['pid'])):raise ValueError('ENDPOINT_STILL_STOPPING')
+        if changed:
             backup=ROOT/'.private/state/config-backups'/uuid.uuid4().hex/'server-control-online.json'
             write(backup,before)
             config.update(transport_host=host,display=display)
@@ -60,11 +100,13 @@ def endpoint(reload=False):
             write(path,config)
             print(json.dumps({'backup':str(backup),'before_sha256':hashlib.sha256(before).hexdigest(),
                 'after_sha256':hashlib.sha256(path.read_bytes()).hexdigest()}),flush=True)
-        command=[sys.executable,'-B',str(ROOT/'etx/session_agent.py'),
-            'start-control','--config',str(path)]
-        if reload:command.append('--reload')
-        result=subprocess.run(command,timeout=45)
-        return result.returncode
+        elif path.read_bytes()!=before:
+            raise ValueError('CONFIGURATION_CHANGED')
+        # One bounded startup. After the initial 45 s keep observing the same
+        # supervisor and receiver for up to 135 s more, without another spawn.
+        result=start_files(load_config(path),path,reload=reload,attempts=720)
+        print(json.dumps(result),flush=True)
+        return 0 if result['state']=='ready' else 2
 
 
 def worker(profile):

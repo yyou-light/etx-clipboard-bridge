@@ -78,6 +78,32 @@ def validate(value):
     return value
 
 
+def ensure_private_directory(path):
+    """Remove inherited setgid only on a leaf created here. Never chmod an existing path."""
+    path = Path(path).absolute()
+    if '..' in path.parts or any(p.is_symlink() for p in (path, *path.parents)):
+        raise ValueError('PRIVATE_DIRECTORY_LINK')
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    created = False
+    try:
+        path.mkdir(mode=0o700)
+        created = True
+    except FileExistsError:
+        pass
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != os.geteuid():
+            raise ValueError('PRIVATE_DIRECTORY_OWNER')
+        if created and stat.S_IMODE(info.st_mode) == 0o2700:
+            os.fchmod(fd, 0o700)
+        if stat.S_IMODE(os.fstat(fd).st_mode) != 0o700:
+            raise ValueError('PRIVATE_DIRECTORY_MODE')
+    finally:
+        os.close(fd)
+    return path
+
+
 def configure(path=None):
     global _loaded,_loaded_path
     path=Path(path or os.environ.get('ETX_X11_SITE',ROOT/'.private/site.json')).absolute()

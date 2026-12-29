@@ -46,6 +46,95 @@ class InstallTests(unittest.TestCase):
         self.assertFalse(report['verified'])
         self.assertFalse(any(self.root.iterdir()))
 
+    @unittest.skipUnless(os.name == 'posix', 'Linux private directories')
+    def test_setgid_cleared_only_on_created_leaf(self):
+        from site_config import ensure_private_directory
+        self.root.chmod(0o2700)
+        self.assertEqual(ai.private_paths(self.root), 'normalize_new_setgid')
+        leaf = ensure_private_directory(self.root / '.private')
+        self.assertEqual(leaf.stat().st_mode & 0o7777, 0o700)
+        self.assertEqual(self.root.stat().st_mode & 0o7777, 0o2700)
+        leaf.chmod(0o2700)
+        self.assertEqual(ai.private_paths(self.root), 'review_existing')
+        with self.assertRaisesRegex(ValueError, 'PRIVATE_DIRECTORY_MODE'):
+            ensure_private_directory(leaf)
+        self.assertEqual(leaf.stat().st_mode & 0o7777, 0o2700)
+        link = self.root / 'store'
+        link.symlink_to(leaf)
+        with self.assertRaisesRegex(ValueError, 'PRIVATE_DIRECTORY_LINK'):
+            ensure_private_directory(link)
+
+    def test_wave_advice_does_not_execute_tools(self):
+        import wave_runtime
+        with patch('subprocess.run', side_effect=AssertionError), patch('shutil.which', return_value=None):
+            check = lambda: ai.wave_environment(demo_site(), self.root, self.root)
+            self.assertEqual(check()['next_action'], 'locate_site_xverif')
+            self.touch('xdebug/Makefile')
+            self.assertEqual(check()['next_action'], 'resolve_build_tools')
+            for name in wave_runtime.REQUIRED:
+                self.touch(name).chmod(0o700)
+            status = check()
+            self.assertEqual(status['next_action'], 'stage_prebuilt')
+            self.assertEqual(status['missing_runtime'], ['verdi', 'npi', 'lsf'])
+            self.assertNotIn(str(self.root), json.dumps(status))
+
+    def test_audit_does_not_pair_or_probe(self):
+        args = Namespace(worker=None, check_linkage=False, online=False, probe_id=None, wave_id=None)
+        with patch.object(ai, 'Project', side_effect=AssertionError), \
+                patch.object(ai, 'stage', return_value='handoff_or_pair'), \
+                patch.object(ai, 'configure', return_value=demo_site()):
+            result = ai.audit(self.root, 'windows', args)
+            self.assertEqual(result['pairing'], 'not_paired')
+            self.assertEqual(result['backend'], 'not_checked')
+            self.assertFalse(result['verified'])
+            args.online = True
+            with self.assertRaisesRegex(ValueError, 'PAIRED_WINDOWS_REQUIRED'):
+                ai.audit(self.root, 'windows', args)
+
+    def test_audit_receipt_bound_to_kind_peer_site_release_and_cache(self):
+        site = demo_site()
+        site['wave'] = json.loads((BASE / 'config/wave.example.json').read_bytes())
+        site['wave']['release'] = 'b' * 64
+        file = '/srv/test/results/example.fsdb'
+        site['permissions']['wave_fsdbs'] = [file]
+        session = self.root / ai.SESSION
+        write(session / 'server-public.pem', b'example')
+        request = session / 'bridge-state-x11/requests' / (self.rid + '.json')
+        result = self.root / '.work/x11/xverif' / (self.rid + '.result.json')
+        write(result, dict(request_id=self.rid, transport='x11', verified=True, status='exited',
+                           fsdb=file, resource_release=dict(confirmed=True),
+                           result=dict(query_ok=True, lsf=dict(terminal_confirmed=True))))
+        record = dict(request_id=self.rid, kind='wave', options=dict(fsdb=file),
+                      native=ai.wave_settings_id(site), bridge_release=ai.release_identity(),
+                      peer_sha256=sha256(b'example').hexdigest(), state='submitted',
+                      result_cache_sha256=sha256(result.read_bytes()).hexdigest())
+        def check():
+            write(request, record)
+            return ai.receipt_check(self.root, site, self.rid, 'wave')
+        self.assertEqual(check(), 'pending')
+        record['state'] = 'complete'
+        self.assertEqual(check(), 'verified_receipt')
+        with self.assertRaisesRegex(ValueError, 'KIND_MISMATCH'):
+            ai.receipt_check(self.root, site, self.rid, 'wave_probe')
+        for key in ('bridge_release', 'native', 'peer_sha256'):
+            with patch.dict(record, {key: 'old'}), self.assertRaisesRegex(ValueError, 'CONTEXT_MISMATCH'):
+                check()
+        write(result, {})
+        with self.assertRaisesRegex(ValueError, 'CACHED_RESULT_HASH_MISMATCH'):
+            check()
+
+    def test_audit_worker_uses_recent_matching_registration(self):
+        site = demo_site()
+        site['remote']['queue_root'] = str(self.root)
+        path = self.root / 'workers' / (self.rid + '.json')
+        info = dict(profile='work01', id=self.rid, parallel=True, command_certificate='synthetic',
+                    at=ai.time.time(), busy=False)
+        write(path, info)
+        self.assertEqual(ai.worker_check(site, 'work01'), 'idle')
+        self.assertEqual(ai.worker_check(site, 'work02'), 'no_fresh_heartbeat')
+        write(path, dict(info, at=info['at'] - 120))
+        self.assertEqual(ai.worker_check(site, 'work01'), 'no_fresh_heartbeat')
+
     def test_openssl_fallback_does_not_override_explicit_choice(self):
         file = self.touch('Git/mingw64/bin/openssl.exe')
         with patch.dict(os.environ, ProgramFiles=str(self.root)), patch('shutil.which', return_value=None):

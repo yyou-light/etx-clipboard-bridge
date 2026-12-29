@@ -13,10 +13,11 @@ import shutil
 import stat
 import subprocess
 import sys
+import time
 import zipfile
 
 from configure import ROOT, verify_release, windows, linux, crypto
-from site_config import DEFAULT, configure, validate, release_identity
+from site_config import DEFAULT, configure, validate, release_identity, wave_settings_id
 
 sys.path[:0] = [str(ROOT), str(ROOT / 'clients')]
 import etx_bridge as bridge
@@ -101,17 +102,22 @@ def wave_environment(settings, source=None, verdi=None, compiler=None):
     """Presence checks only. Do not source scripts, import vendor code or consume licenses."""
     wave = settings['wave']
     remote = settings['remote']
+    origin = 'argument'
     if not source:
         if 'native' in wave:
+            origin = 'selected_release'
             source = Path(wave['root']) / 'releases' / wave['release']
         else:
             source = os.environ.get('XVERIF_HOME')
+            origin = 'XVERIF_HOME' if source else 'missing'
     tool = verdi or wave.get('native', {}).get('verdi_home') or os.environ.get('VERDI_HOME')
     def has(base, relative):
         return bool(base and Path(base).is_absolute() and (Path(base) / relative).is_file())
-    from wave_runtime import REQUIRED
-    return dict(xverif_source=has(source, 'xdebug/Makefile'),
-                xverif_tree=all(has(source, name) for name in REQUIRED),
+    from wave_runtime import REQUIRED, EXECUTABLES
+    tree = (all(has(source, name) for name in REQUIRED) and
+            all(os.access(Path(source) / name, os.X_OK) for name in EXECUTABLES))
+    build = has(source, 'xdebug/Makefile')
+    tools = dict(source_origin=origin, xverif_source=build, xverif_tree=tree,
                 verdi=has(tool, 'bin/verdi'),
                 npi=all(has(tool, 'share/NPI/lib/LINUX64/' + name)
                         for name in ('libNPI.so', 'libnpiL1.so', 'libvfs.so')),
@@ -119,6 +125,31 @@ def wave_environment(settings, source=None, verdi=None, compiler=None):
                 make=bool(shutil.which('make')), nm=bool(shutil.which('nm')),
                 lsf=bool(shutil.which('bsub', path=remote['eda_bin'] or None)),
                 configured='native' in wave, authorized_files=len(settings['permissions']['wave_fsdbs']))
+    tools['missing_runtime'] = [k for k in ('verdi', 'npi', 'lsf') if not tools[k]]
+    tools['missing_build'] = [k for k in ('compiler', 'make', 'nm', 'npi') if not tools[k]]
+    if tree:
+        action = 'check_linkage' if origin == 'selected_release' else 'stage_prebuilt'
+    elif build:
+        action = 'resolve_build_tools' if tools['missing_build'] else 'build_from_trusted_source'
+    else:
+        action = 'locate_site_xverif'
+    return dict(tools, next_action=action)
+
+
+def private_paths(root):
+    folder = root / '.private'
+    inherited = bool(root.stat().st_mode & stat.S_ISGID)
+    for path in (folder, folder / 'state', folder / 'queue', folder / 'locks', folder / 'identity'):
+        if path.is_symlink():
+            return 'review_existing'
+        if path.exists():
+            info = path.stat()
+            if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+                    or stat.S_IMODE(info.st_mode) != 0o700):
+                return 'review_existing'
+    if not folder.exists() and inherited:
+        return 'normalize_new_setgid'
+    return 'ok'
 
 
 def inspect(root, side, args):
@@ -132,10 +163,15 @@ def inspect(root, side, args):
     if not tool and side == 'linux':
         tool = settings['remote']['openssl']
     checks = dependencies(side, tool)
+    mode = private_paths(root) if side == 'linux' and os.name == 'posix' else None
+    if mode:
+        checks['private_directories'] = mode != 'review_existing'
     missing = [key for key, value in checks.items() if not value]
     info = dict(side=side, state=step, prerequisites=checks, missing=missing,
                 next_action='review_partial' if step == 'review_partial' else
                             'resolve_prerequisites' if missing else step, verified=False)
+    if mode:
+        info['private_directory_action'] = mode
     if args.wave:
         if side == 'linux':
             info['wave'] = wave_environment(settings, args.source, args.verdi_home, args.compiler)
@@ -219,6 +255,7 @@ def sample_hash(settings, sample):
 def receive(args):
     require(os.name == 'posix' and stage(ROOT, 'linux') == 'receive', 'FRESH_LINUX_BOOTSTRAP_REQUIRED')
     require(all(dependencies('linux').values()), 'LINUX_PREREQUISITES')
+    require(private_paths(ROOT) != 'review_existing', 'PRIVATE_DIRECTORY_MODE')
     bootstrap = ROOT / 'bootstrap'
     site = validate(decoded(regular(bootstrap / 'site.json', 65536).read_bytes()))
     require(not site['permissions']['write_roots'] and not site['wave']['enabled'], 'READ_ONLY_SETUP_REQUIRED')
@@ -299,9 +336,111 @@ def check_mcp(root, settings):
     tools = {t['name']: t for t in responses[1]['result']['tools']}
     require(set(tools) == {'xverif_bridge_probe', 'xverif_wave_query', 'xverif_bridge_result',
                            'xverif_bridge_status'}, 'MCP_TOOLS_MISSING')
-    files = tools['xverif_wave_query']['inputSchema']['properties']['fsdb']['enum']
+    properties = tools['xverif_wave_query']['inputSchema']['properties']
+    require(properties['queries']['maxItems'] == 16, 'MCP_NATIVE_LIMIT_MISMATCH')
+    files = properties['fsdb']['enum']
     require(sorted(files) == sorted(settings['permissions']['wave_fsdbs']), 'MCP_SCOPE_MISMATCH')
     return dict(state='local_mcp_ready', tools=sorted(tools), registered=False, verified=False)
+
+
+def receipt_check(root, settings, rid, kind):
+    """Read only a completed local receipt for this peer, release and wave configuration."""
+    require(re.fullmatch('[0-9a-f]{32}', rid), 'BAD_REQUEST_ID')
+    directory = root / SESSION
+    request = directory / 'bridge-state-x11/requests' / (rid + '.json')
+    record = decoded(regular(request, 65536, True).read_bytes())
+    require(record.get('request_id') == rid and record.get('kind') == kind, 'RECEIPT_KIND_MISMATCH')
+    peer = regular(directory / 'server-public.pem', 8192, True)
+    require(record.get('peer_sha256') == sha256(peer.read_bytes()).hexdigest() and
+            record.get('bridge_release') == release_identity() and
+            'native' in settings['wave'] and record.get('native') == wave_settings_id(settings),
+            'RECEIPT_CONTEXT_MISMATCH')
+    if record.get('state') != 'complete':
+        return 'pending'
+    if record.get('error'):
+        return 'failed'
+    cache = root / '.work/x11/xverif' / (rid + '.result.json')
+    raw = regular(cache, 262144, True).read_bytes()
+    require(sha256(raw).hexdigest() == record.get('result_cache_sha256'), 'CACHED_RESULT_HASH_MISMATCH')
+    result = decoded(raw)
+    require(result.get('request_id') == rid and result.get('transport') == 'x11', 'RECEIPT_ID_MISMATCH')
+    if kind == 'wave':
+        require(result.get('fsdb') == record['options']['fsdb'] and
+                result['fsdb'] in settings['permissions']['wave_fsdbs'], 'RECEIPT_SCOPE_MISMATCH')
+        if (result.get('resource_release', {}).get('confirmed') is not True or
+                result.get('result', {}).get('lsf', {}).get('terminal_confirmed') is not True or
+                result.get('result', {}).get('query_ok') is not True):
+            return 'failed'
+    return 'verified_receipt' if result.get('verified') is True and result.get('status') == 'exited' else 'failed'
+
+
+def worker_check(settings, profile):
+    directory = no_links(Path(settings['remote']['queue_root']) / 'workers')
+    now = time.time()
+    matches = []
+    for path in directory.glob('*.json'):
+        item = decoded(regular(path, 65536, True).read_bytes())
+        if (item.get('profile') == profile and item.get('id') == path.stem and
+                item.get('parallel') is True and item.get('command_certificate') and
+                0 <= now - item.get('at', 0) < 15):
+            matches.append('busy' if item.get('busy') else 'idle')
+    return matches[0] if len(matches) == 1 else 'ambiguous' if matches else 'no_fresh_heartbeat'
+
+
+def audit(root, side, args):
+    """No dispatch. Live hello and local vendor loading require explicit flags."""
+    state = stage(root, side)
+    result = dict(side=side, state=state, verified=False, pairing='not_checked', live_release='not_checked',
+                  receiver='not_checked', worker='not_checked', local_mcp='not_checked',
+                  npi='not_checked', backend='not_checked', waveform='not_checked')
+    if side == 'windows':
+        require(not args.worker and not args.check_linkage, 'LINUX_REQUIRED')
+        paired = state == 'verify'
+        result['pairing'] = 'peer_saved' if paired else 'not_paired'
+        require(paired or not (args.online or args.probe_id or args.wave_id), 'PAIRED_WINDOWS_REQUIRED')
+        if state not in ('verify', 'handoff_or_pair', 'check_peer'):
+            return result
+        settings = configure(root / '.private/site.json')
+        if 'native' in settings['wave'] and settings['permissions']['wave_fsdbs']:
+            result['local_mcp'] = check_mcp(root, settings)['state']
+        else:
+            result['local_mcp'] = 'wave_not_configured'
+        if args.online:
+            endpoint = verify_receiver(root)
+            result['live_release'] = 'matched'
+            if 'native' in settings['wave']:
+                require(endpoint.get('wave_native') == wave_settings_id(settings), 'WAVE_SITE_MISMATCH')
+        if args.probe_id:
+            result['backend'] = receipt_check(root, settings, args.probe_id, 'wave_probe')
+        if args.wave_id:
+            result['waveform'] = receipt_check(root, settings, args.wave_id, 'wave')
+        result['verified'] = (result['live_release'] == 'matched' and
+                              result['local_mcp'] == 'local_mcp_ready' and
+                              result['backend'] == result['waveform'] == 'verified_receipt')
+    else:
+        require(not (args.online or args.probe_id or args.wave_id), 'WINDOWS_REQUIRED')
+        if state != 'verify_or_start':
+            return result
+        from session_agent import endpoint_snapshot, receiver_ready, load_config
+        from session_runner_pause import identity
+        config = load_config(root / 'server-control-online.json')
+        settings = configure(root / '.private/site.json')
+        snapshot = endpoint_snapshot(no_links(Path(config['state'] + '-status')))
+        child = snapshot['receiver']
+        native = wave_settings_id(settings) if 'native' in settings['wave'] else None
+        result['receiver'] = 'not_ready'
+        if receiver_ready(config, snapshot, identity, time.time()):
+            matches = child.get('release') == release_identity() and child.get('wave_native') == native
+            result['receiver'] = 'ready' if matches else 'reload_required'
+        if args.worker:
+            result['worker'] = worker_check(settings, args.worker)
+        if args.check_linkage:
+            from wave_runtime import wave_runtime_environment, check_linkage, child_environment
+            require(native, 'WAVE_NOT_CONFIGURED')
+            env, _ = wave_runtime_environment(settings, child_environment(settings))
+            check_linkage(env)
+            result['npi'] = 'linked'
+    return result
 
 
 def arguments():
@@ -322,6 +461,12 @@ def arguments():
         verify.add_argument('--' + key, required=True)
     verify.add_argument('--resume', action='store_true')
     commands.add_parser('mcp-check', allow_abbrev=False)
+    report = commands.add_parser('audit', allow_abbrev=False)
+    report.add_argument('--online', action='store_true')
+    report.add_argument('--probe-id')
+    report.add_argument('--wave-id')
+    report.add_argument('--worker', choices=['work%02d' % n for n in range(1, 6)])
+    report.add_argument('--check-linkage', action='store_true')
     return parser.parse_args()
 
 
@@ -332,6 +477,8 @@ def main():
         verify_release()
         if args.action == 'inspect':
             result = inspect(ROOT, 'windows' if os.name == 'nt' else 'linux', args)
+        elif args.action == 'audit':
+            result = audit(ROOT, 'windows' if os.name == 'nt' else 'linux', args)
         elif args.action == 'prepare':
             result = prepare(args)
         elif args.action == 'receive':

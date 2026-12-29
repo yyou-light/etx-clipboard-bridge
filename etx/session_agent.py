@@ -271,39 +271,61 @@ def reload_receiver(receiver, config_path, inspect):
         pass
 
 
-def start_files(config, config_path, popen=None, sleep=time.sleep, inspect=None, *, reload=False):
+def control_scope(config):
+    # Only wave_toolchain.apply fields may change during a wave reload.
+    mutable = {'wave_enabled', 'wave_root', 'wave_fsdbs', 'wave_release'}
+    return digest(canonical({k: v for k, v in config.items() if k not in mutable}))
+
+
+def endpoint_snapshot(folder):
+    values = {}
+    for name in ('supervisor', 'receiver'):
+        path = folder / (name + '.json')
+        require(not path.is_symlink(), 'STATE_SYMLINK_REJECTED')
+        values[name] = Files.meta(path) if path.exists() else {}
+    return values
+
+
+def process_live(report, inspect):
+    from session_runner_pause import same_process
+    ident = report.get('process_identity')
+    return bool(ident and ident['pid'] == report.get('pid', ident['pid'])
+                and same_process(ident, inspect(ident['pid'])))
+
+
+def receiver_ready(config, snapshot, inspect, now):
+    parent, child = snapshot['supervisor'], snapshot['receiver']
+    return (parent.get('state') == 'running' and child.get('state') == 'ready'
+            and parent.get('endpoint_id') == child.get('endpoint_id') == config['endpoint_id']
+            and parent.get('generation') == child.get('generation')
+            and parent.get('child_pid') == child.get('pid')
+            and 0 <= now - parent.get('updated_at', 0) < 30
+            and 0 <= now - child.get('heartbeat_at', 0) < 30
+            and process_live(parent, inspect) and process_live(child, inspect))
+
+
+def start_files(config, config_path, popen=None, sleep=time.sleep, inspect=None, *, reload=False,
+                attempts=80):
     """Start this fixed maintainer detached from the terminal, at most once."""
     import subprocess
-    from session_runner_pause import identity,same_process
+    from session_runner_pause import identity
     require(config.get('profile') in ('files-online-v1','execution-online-v1'),'FILE_PROFILE_SCOPE_REJECTED')
     popen=popen or subprocess.Popen
     inspect=inspect or identity
     folder=endpoint_status_directory(config)
     expected_release=release_identity()
-    def snapshot():
-        values={}
-        for name in ('supervisor','receiver'):
-            path=folder/(name+'.json')
-            require(not path.is_symlink(),'STATE_SYMLINK_REJECTED')
-            values[name]=Files.meta(path) if path.exists() else {}
-        return values
-    def alive(value):
-        expected=value.get('process_identity')
-        return bool(expected and same_process(expected,inspect(expected['pid'])))
-    value=snapshot()
-    if not alive(value['supervisor']):
-        require(not alive(value['receiver']),'ORPHAN_RECEIVER_REQUIRES_REVIEW')
+    value=endpoint_snapshot(folder)
+    if not process_live(value['supervisor'], inspect):
+        require(not process_live(value['receiver'], inspect),'ORPHAN_RECEIVER_REQUIRES_REVIEW')
         command=[sys.executable,'-E','-s','-B',str(Path(__file__).resolve()),
             'maintain-files','--config',str(Path(config_path).absolute())]
         popen(command,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,start_new_session=True)
     reload_sent=False
-    for _ in range(80):
-        value=snapshot();supervisor,receiver=value['supervisor'],value['receiver']
-        if (alive(supervisor) and alive(receiver) and receiver.get('state')=='ready' and
-                receiver.get('endpoint_id')==config['endpoint_id'] and
-                supervisor.get('generation')==receiver.get('generation') and
-                supervisor.get('child_pid')==receiver.get('pid')):
+    for _ in range(attempts):
+        value=endpoint_snapshot(folder)
+        supervisor,receiver=value['supervisor'],value['receiver']
+        if receiver_ready(config,value,inspect,time.time()):
             expected_wave = wave_settings_id(site()) if 'native' in site()['wave'] else None
             if receiver.get('release')==expected_release and receiver.get('wave_native') == expected_wave:
                 return {'state':'ready','endpoint_id':config['endpoint_id'],
@@ -316,7 +338,7 @@ def start_files(config, config_path, popen=None, sleep=time.sleep, inspect=None,
             if not reload_sent:
                 reload_receiver(receiver,config_path,inspect)
                 reload_sent=True
-        if supervisor.get('state') in ('blocked','waiting_runner_idle'):
+        if supervisor.get('state') in ('blocked','waiting_runner_idle') and process_live(supervisor,inspect):
             return {'state':supervisor['state'],'last_error':supervisor.get('last_error')}
         sleep(0.25)
     return {'state':'starting_or_reconnecting','endpoint_id':config['endpoint_id']}
@@ -358,6 +380,7 @@ def maintain_files(config, config_path, popen=None, sleep=time.sleep):
             'generation':generation,'pid':os.getpid(),
             'child_pid':child.pid if child else None,'updated_at':int(time.time()),
             'last_exit_code':previous_code,'last_error':last_error,
+            'control_sha256':baseline,'control_scope':control_scope(config),
             'process_identity':process_identity})
     try:
         with file_lock(status_root/'supervisor.lock',timeout=1):

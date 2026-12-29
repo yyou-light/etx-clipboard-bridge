@@ -43,7 +43,7 @@ Windows 客户端只在任务中检查变化后的开头。首行完整匹配 `E
 
 1. 在目标版本的 Windows 源码目录运行 `python scripts/build_release.py --check` 和 `python scripts/build_release.py`，生成 `.work/dist/etx-clipboard-bridge-<版本>.zip` 及 SHA256 文件。将同一份包用于两端。等当前收发和安装事务结束，再备份两端将替换的公开文件和发布清单。
 2. 用发布包更新两个现有安装目录中的公开文件，最后更新 `config/release.json`。保留 `.private/`、运行状态目录及原 Worker 进程。两端各运行一次 `python scripts/build_release.py --check` 校验安装文件，Linux 使用 `python3`。
-3. 在原图形 ETX 的安装目录执行 `python3 scripts/start.py endpoint --reload`。从 0.3.1 起，这个命令检查当前运行的版本，必要时只让 supervisor 重载原接收器，确认新接收器 ready 后才成功返回。普通 `endpoint` 遇到旧进程会提示 `upgrade_reload_required`。
+3. 在原图形 ETX 的安装目录执行 `python3 scripts/start.py endpoint --reload`。0.5.2 会检查正在运行的版本和控制文件。仅接收器需要更新时复用 supervisor。旧版 supervisor 升级或波形控制文件变化时，核对进程身份和启动参数，先让原 supervisor 等接收器正常退出，再启动新一代并核对心跳。该过程保留队列、密钥和 Worker，并会短暂中断收发。请在无在途请求的维护窗口执行。普通 `endpoint` 遇到旧进程会提示 `upgrade_reload_required`。
 4. AI 在 Windows 的安装目录执行 `python scripts/start.py verify`，使用现有配对向运行中的接收器核实版本及发布清单 SHA256。看到 `"state": "verified"` 后，用一小段普通文字检查双向粘贴，并按[安装指南第 5 节](QUICKSTART.md)用离线剪切板回读一个已授权的小文本文件，核对 SHA256。
 
 `upgrade_reload_required` 表示磁盘版本和运行中的接收端版本不同。`upgrade_incomplete` 表示 Windows 收到的接收端版本缺失或发布清单不一致。核对两个安装目录及接收端重载结果后重新验证。升级中断时保留原任务号和回执。需要回退时，恢复两端各自的备份和旧发布清单，再按目标版本支持的方式重载接收端。
@@ -76,6 +76,10 @@ Worker 和剪贴板接收端是独立进程。这次 Linux 核心只需更新 `e
 该清理不删除 ETX 原始日志和接收端的不可变传输快照，也不删除源码基线及安装/恢复凭据。日志摘录不会生成完整日志快照；需要完整下载时，要将本地临时日志和远端传输缓存分别计入各自磁盘占用。
 
 ## 故障定位
+
+- 遇到 `starting_or_reconnecting`，先用 `python3 -B scripts/ai_install.py audit` 复核同一安装。状态过旧、代次不一致、进程身份不符时不报 ready。不要重建身份或直接删除状态文件。
+- `ENDPOINT_NOT_READY_FOR_RELOAD` 或 `ENDPOINT_STILL_STOPPING` 表示需要核实旧进程状态。等待它完成，保留原任务再复查。不要强杀进程。
+- `CONFIG_CHANGED_RESTART_REQUIRED` 表示控制文件有波形以外的变更，或旧 supervisor 正在处理已变更的文件。对照备份核实配置和两端版本，不能禁用摘要校验。
 
 - `CONFIGURATION_REQUIRED`：先完成一次私有配置；普通重启不要重新安装。
 - `USE_AN_EXISTING_GRAPHICAL_ETX_TERMINAL`：在已经登录的图形 ETX 终端启动，普通 SSH 终端的 DISPLAY 可能为空。

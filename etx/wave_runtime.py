@@ -29,7 +29,8 @@ def private(path, create=False):
     require(path.is_absolute() and '..' not in path.parts and
             not any(p.is_symlink() for p in (path, *path.parents)), 'WAVE_STORE_PATH')
     if create:
-        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        from site_config import ensure_private_directory
+        ensure_private_directory(path)
     info = path.lstat()
     require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid()
             and stat.S_IMODE(info.st_mode) == 0o700, 'WAVE_STORE_PERMISSIONS')

@@ -4,6 +4,8 @@
 
 **[AI 安装入口](docs/AI_INSTALL.md)** · [安装命令参考](docs/QUICKSTART.md) · [波形组件](docs/WAVE.md) · [更新日志](CHANGELOG.md) · [运维与排错](docs/OPERATIONS.md)
 
+已安装或中途恢复时，先运行 `python -B scripts/ai_install.py inspect`。用 [统一验收](docs/AI_INSTALL.md#统一验收) 的 `audit` 分辨本地就绪、对端连通和实际波形查询结果。Linux 用对应的 python3。
+
 ## 把仓库地址和下面这句话交给 AI
 
 > 请安装或升级这个 ETX 剪切板桥接器。先读 AGENTS.md 和 docs/AI_INSTALL.md，检查我已有的配置，按当前安装进度继续。默认只开获准目录的文件读取。由你生成个人包、配对并用一个小文件验收。只在缺少信息、需要我登录或交接文件时找我。保留原有身份和任务，不启动仿真。

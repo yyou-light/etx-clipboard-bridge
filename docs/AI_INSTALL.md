@@ -30,6 +30,8 @@ python3 -B scripts/ai_install.py inspect
 | `verify` | Windows 已保存对端证书，先运行 `python -B scripts/start.py verify` 确认实际在线版本。升级或安装验收时再回读 |
 | `review_partial` | 检测到残留配置、身份不全或两端目录混用。核对原目录和备份，从最后成功步骤继续。不删目录、不覆盖身份、不自动配对 |
 
+Linux 关注 `private_directory_action`。如果父目录有 setgid，单独使用 `umask 077` 仍可能产生 2700。遇到 `normalize_new_setgid` 可以继续首次安装，脚本仅把自己新建的 2700 私有目录改为 0700。遇到 `review_existing` 时核实已有私有目录的属主、模式和链接。不得递归修改家目录、项目或共享目录，不删除旧身份。
+
 若发现 `RELEASE_FILE_CHANGED`，检查发布文件、换行和清单，使用原包修复。禁止直接重建该目录的摘要来消除报错。日常重启只用[重启流程](QUICKSTART.md#7-重启与剪切板保护)，不要重复执行首次安装。
 
 ## 新装时只补齐缺失输入
@@ -99,6 +101,32 @@ python -B scripts/ai_install.py @Check
 - `accept` 核对运行中的双端版本和发布清单，只沿离线剪切板读取这一个样本。要求源、回执和本地内容三份摘要一致。只在 `state=accepted` 且 `verified=true` 时报告基础安装成功，给出版本、请求号、字节数和摘要。不会永久增加项目读取范围。
 - 中断后沿用同一请求号和参数，检查 `.work/bridge-read/install-check/<请求号>/request.json`。有原记录时运行 `python -B scripts/ai_install.py @Check --resume`。若原进程仍在工作，等它结束。未建立读记录时先处理配对或版本错误，确认尚未发送才沿用同号执行原命令。身份、样本或校验冲突时不要重新发起读取。
 - `UPGRADE_INCOMPLETE` 表示两端版本或发布清单不一致。按[运维指南](OPERATIONS.md#双端升级)备份和更新两端，保留身份与任务，再重载原接收器。升级不交接个人安装包。
+
+## 统一验收
+
+0.5.2 起，在两侧的实际安装根分别运行下面的命令。默认仅检查本地，Linux 不加载厂商程序，Windows 不发起配对或派单。命令输出 JSON，`ok` 表示检查命令执行成功。未检查的项目保留 `not_checked`。不要把它当成失败或通过。
+
+```bash
+python3 -B scripts/ai_install.py audit
+```
+
+```powershell
+python -B scripts/ai_install.py audit
+```
+
+- Linux 启动仍用 `python3 -B scripts/start.py endpoint`。前 45 秒未就绪会继续检查原进程，最多再检查约 135 秒。若返回 `starting_or_reconnecting`，只用 audit 复核。要求 `receiver=ready`，由同一代进程、近期心跳及匹配的发布版本和波形配置共同确定。
+- 需要启动 Worker 时，确认编号空闲，在独立的 ETX 前台终端运行 `python3 -B scripts/start.py worker work01` 并保持终端在线。在另一终端运行 `python3 -B scripts/ai_install.py audit --worker work01`。这是一次本地登记检查，`idle` 或 `busy` 表示看到新鲜心跳。只有 idle 可接新任务。不要因此启动仿真。
+- Linux 已启用波形且允许检查真实工具时，可追加 `--check-linkage`。要求 `npi=linked`。链接成功仍需要计算节点上的实际探测。
+- Windows 的 `pairing=peer_saved` 仅表示已保存对端证书。经授权使用 `audit --online` 发送一次 hello，检查在线发布版本和原生波形配置。基础安装验收仍需前面的 `accept`，核对小文件的三份摘要。
+- Windows 原生波形配置和文件清单就绪后，audit 会实际启动本地 stdio 并检查目录。即使尚未配对也可独立诊断。只有 `local_mcp=local_mcp_ready` 表示本地通过，宿主注册单独核对。正式的 `mcp-check` 保留配对前提。
+
+已经按[波形指南](WAVE.md#4-验收与恢复)取得探测和实际查询的两个最终结果后，AI 使用原始请求号执行下列命令。缺回执时先按原号取结果，不重复派单。
+
+```powershell
+python -B scripts/ai_install.py audit --online --probe-id $ProbeId --wave-id $WaveId
+```
+
+`backend` 和 `waveform` 分别核对本地保存的最终回执。要求请求类别、编号、缓存摘要、原生配置、对端证书和发布清单一致。旧版本缺少这些凭据时保留原结果，不能计入本次验收。只有在线版本匹配、本地 MCP 通过、两项均为 `verified_receipt` 时，本命令才返回 `verified=true`。这说明该安装有匹配的历史成功回执，不保证许可证此刻可用。Linux 本地检查和只安装文件通道均按分项判断，无需启用波形。
 
 ## 验收后如何工作
 

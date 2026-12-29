@@ -11,7 +11,7 @@ import time
 import uuid
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'etx'))
-from site_config import site,configure,release_files,wave_settings_id
+from site_config import site,configure,release_files,wave_settings_id,release_identity
 from wave_queries import validate_wave_queries, WaveQueryError
 from session_jobs import canonical
 from common import BridgeError,encoded,decoded,regular,private_dir,atomic_write,digest,ID_RE
@@ -118,6 +118,9 @@ class X11Client:
         rid=uuid.uuid4().hex
         record={'request_id':rid,'operation':operation,'kind':kind,'options':options,
             'signature':signature,'state':'preparing'}
+        peer=self.root/'.private/x11/session/server-public.pem'
+        if native and peer.exists():
+            record.update(bridge_release=release_identity(),peer_sha256=digest(regular(peer,8192,True).read_bytes()))
         path=self.records/(rid+'.json');atomic_write(path,encoded(record))
         self.preparing_id=rid
         record['native'] = binding

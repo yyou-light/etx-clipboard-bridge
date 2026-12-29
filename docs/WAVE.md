@@ -21,6 +21,22 @@ Windows 报告传输配置、Codex CLI、原生开关和授权文件数量。Lin
 3. 配置变更由 AI 在私有副本中完成。保留其他设置并输出差异摘要，不打印个人数据。若回归根、队列或 Python 不合适，先处理站点配置。这些字段超出波形专用 apply 的修改范围。
 4. 第 4 节实际验收需要用户授权具体文件。只在用户要接入 Codex 时处理第 5 节。未注册 MCP 也能用查询命令。
 
+### 新用户如何取得 xverif
+
+先使用站点已授权的工具发布目录、环境模块提供的安装位置或维护方交付的同版本源码包。桥接器不分发 xverif、Verdi、LSF 或许可证。来源不明、仅有 Python 包或只有单个可执行文件时，向站点维护方取得完整工具树及其版本和校验信息。不要拼接不同版本的目录，也不要在个人包中携带厂商文件。
+
+在 Worker 将使用的 Linux 环境中执行 `python3 -B scripts/ai_install.py inspect --wave`。有已确认的候选路径时，附加 `--source "$SOURCE" --verdi-home "$VERDI" --compiler "$CXX"`。未提供的参数应省略。只输出缺项和来源类型，不回传站点路径或凭据。
+
+| wave.next_action | AI 后续动作 |
+| --- | --- |
+| locate_site_xverif | 按参数、已选版本、XVERIF_HOME 的顺序定位工具树。缺少时索取可信来源 |
+| stage_prebuilt | 已检测到关键文件和可执行权限，按第 2 节暂存并校验版本 |
+| resolve_build_tools | 有源码，先按 missing_build 补齐编译器、make、nm 和 NPI 开发环境 |
+| build_from_trusted_source | 核对可信来源、编译节点和头文件后按第 2 节构建 |
+| check_linkage | 已选工具树存在，按第 3 节检查真实动态链接和 Python 导入 |
+
+`missing_runtime` 独立列出缺失的 Verdi、NPI 和 LSF。发现构建产物不表示已有许可证。先完成工具暂存和双端配置，再在维护窗口重载。重载后用 `python3 -B scripts/ai_install.py audit` 核对 receiver，已获授权时追加 `--check-linkage`。失败按备份回退。正式验收使用[原请求回执](AI_INSTALL.md#统一验收)。
+
 ## 1. 选择安装路径
 
 - 新装时先完成[基础安装和小文件验收](QUICKSTART.md)，再按本页启用。也可先在 ETX 暂存工具，直接把第 3 节的完整配置交给首次安装的 `configure.py windows --site`。
