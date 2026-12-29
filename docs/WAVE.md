@@ -23,7 +23,7 @@ SOURCE=/opt/eda/xverif
 python3 scripts/wave_toolchain.py stage --root "$STORE" --source "$SOURCE"
 ```
 
-已有构建须包含 `tools/xdebug`、`xdebug/xdebug`、`xdebug/libexec/xdebug-engine` 三个可执行文件，以及 xdebug 的 schema、请求示例、xverif_mcp 的源码和包版本元数据。程序选取运行所需目录，拒绝链接、缺失项和不安全的权限。输出的 `version` 来自 MCP 包元数据。把返回的 64 位小写十六进制 `release` 记录在私有配置中。每次加载会重新核对文件名、权限及内容。再次暂存相同内容会复用同一目录。
+已有构建须包含 `tools/xdebug`、`xdebug/xdebug`、`xdebug/libexec/xdebug-engine` 三个可执行文件，以及 xdebug 的 schema、请求示例、xverif_mcp 的源码和包版本元数据。保持原工具树的布局，保留匹配的 xif_agent、xentry、xbit、xloc、xsva 和 xdebug MCP 导入依赖。启动检查会核对实际导入的服务和 xdebug 启动脚本是否位于所选版本目录。程序选取运行所需目录，拒绝链接、缺失项和不安全的权限。输出的 `version` 来自 MCP 包元数据。把返回的 64 位小写十六进制 `release` 记录在私有配置中。每次加载会重新核对文件名、权限及内容。再次暂存相同内容会复用同一目录。
 
 需要构建时，只对可信来源使用以下命令。它在私有临时目录内执行该版本的 Makefile，需要 make、nm、C++ 编译器、NPI 头文件和开发库。站点应依照本地资源政策在允许编译的节点运行。此方式针对提供 `npi-toolchain-check` 和 `all` 目标的 xdebug 源码布局。其他布局请按供应方说明先构建，再运行上面的暂存命令。
 

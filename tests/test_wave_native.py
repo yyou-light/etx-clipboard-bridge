@@ -7,7 +7,6 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from unittest.mock import patch
 
@@ -18,12 +17,10 @@ import wave_runtime as runtime
 import wave_queue
 import wave_input
 import wave_mcp
-import wave_native
 import wave_toolchain
 from session_control import native_options
 from session_protocol import Rejected
 from session_jobs import job_argv, canonical, digest, native_fingerprint
-from wave_session import turn_identity
 
 RID = 'c' * 32
 QUERY = {'action': 'scope.roots', 'args': {}}
@@ -155,6 +152,36 @@ class LinuxAdapter(unittest.TestCase):
         stack.enter_context(patch.object(site_config, '_loaded_path', self.sitefile))
         stack.enter_context(patch.dict(os.environ, ETX_X11_SITE=str(self.sitefile)))
         stack.enter_context(patch.object(wave_input, 'WAVE_STABILITY_SECONDS', 0))
+
+    def test_private_build_and_runtime_imports(self):
+        for name in ('xdebug/Makefile', 'xdebug/specs/actions/actions.yaml',
+                     'xdebug/help.txt', 'third_party/xif_agent/loader.py', 'xentry/src/start.py'):
+            file = self.src / name
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text('synthetic')
+        calls = []
+
+        def tool(argv, **kwargs):
+            if argv[0] == 'nm':
+                return subprocess.CompletedProcess(argv, 0, b'npi_fsdb_sig_value_at(std::__cxx11)')
+            calls.append(argv[-1])
+            self.assertIn('CXXSTD=-std=c++11 -D_GLIBCXX_USE_CXX11_ABI=1', argv)
+            if argv[-1] == 'all':
+                for name in runtime.EXECUTABLES[1:]:
+                    file = kwargs['cwd'].parent / name
+                    file.parent.mkdir(exist_ok=True)
+                    file.write_bytes(b'synthetic engine')
+                    file.chmod(0o700)
+            return subprocess.CompletedProcess(argv, 0)
+
+        with patch('subprocess.run', side_effect=tool):
+            result = runtime.stage(self.src, self.store, lambda tree: wave_toolchain.build(
+                tree, Path(sys.executable), self.root, 2, 'auto'))
+        self.assertEqual(calls, ['npi-toolchain-check', 'all'])
+        home = self.store / 'releases' / result['release']
+        self.assertTrue((home / 'third_party/xif_agent/loader.py').is_file())
+        self.assertFalse((home / 'xdebug/build').exists())
+        self.assertFalse((self.src / 'xdebug/build').exists())
 
     def test_stage_select_rollback_and_tamper(self):
         current, version = runtime.pinned(self.cfg['wave'])

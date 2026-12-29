@@ -102,10 +102,8 @@ def read_wave(site, spec, output, options, metadata):
             source.verify()
             try:
                 result = submit(site, spec, output, effective, queries, direct)
-                started = True
-            except BaseException:
-                started = (output / 'bsub.log').exists()
-                raise
+            finally:
+                started = result is not None or (output / 'bsub.log').exists()
             result.update(input_mode=source.input_mode, input_proof=proof)
             source.verify()
             result['source_checked'] = True

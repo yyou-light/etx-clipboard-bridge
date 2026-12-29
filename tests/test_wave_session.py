@@ -82,7 +82,6 @@ class SessionClient(unittest.TestCase):
         with patch.object(self.client, 'rpc', return_value=pending), self.assertRaises(BridgeError):
             self.client.result(OWNER)
 
-    @unittest.skipUnless(os.name == 'posix', 'Worker filesystem')
     def test_followup_final_digest_and_access(self):
         control = object.__new__(ControlWorker)
         control.state = self.root
@@ -93,11 +92,17 @@ class SessionClient(unittest.TestCase):
         (self.root / OWNER / 'wave-auto').mkdir(parents=True)
         atomic_json(self.root / (RID + '.task.json'), dict(specification=dict(kind='wave_followup',
                     request_id=RID, owner=OWNER, wave_native=self.binding, options=OPTIONS)))
-        atomic_json(self.root / (OWNER + '.task.json'), dict(result='unused'))
+        result_path = self.root / OWNER / 'output/task-result.json'
+        result_path.parent.mkdir()
+        atomic_json(self.root / (OWNER + '.task.json'), dict(result=str(result_path)))
         part = dict(self.partial, request_id=RID, queries=[], query_exec_s=1)
         reply = dict(request_id=OWNER, result='PASS', wave=dict(session_turns=dict(receipts={RID: turn_hash(part)})))
-        control.result_files = SimpleNamespace(read=lambda *_: (canonical(reply), {}))
+        control.result_files = SimpleNamespace(read=lambda file, limit: (file.read_bytes(), {}))
         with patch.object(site_config, '_loaded', self.settings), patch('auto_wave.auto_fetch', return_value=part):
+            missing = control.task_result(dict(request_id=RID))
+            self.assertFalse(missing['ready'])
+            self.assertEqual(missing['error'], 'TASK_RESULT_NOT_PUBLISHED')
+            atomic_json(result_path, reply)
             result = control.task_result(dict(request_id=RID))
             self.assertEqual(result['payload']['request_id'], RID)
             self.assertEqual(result['payload']['result'], 'PASS')

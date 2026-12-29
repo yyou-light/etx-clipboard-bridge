@@ -91,9 +91,8 @@ def run(site, job, output):
             ok = all(q['response'].get('ok') is True for q in result['queries'])
             if ok and cfg['idle_seconds'] and job['direct']:
                 phase = 'followup'
-                turns = serve_auto_wave(output.parent / 'wave-auto', rid, sid, path, before, result, end - 40,
+                serve_auto_wave(output.parent / 'wave-auto', rid, sid, path, before, result, end - 40,
                     validate_wave_queries, execute, idle=cfg['idle_seconds'])
-                result['session_turns'] = turns or result['session_turns']
             require(turn_identity(path.lstat()) == turn_identity(before), 'WAVE_SOURCE_CHANGED')
             result['query_ok'] = ok
     except Exception as exc:

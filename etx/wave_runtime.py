@@ -16,7 +16,8 @@ REQUIRED = (*EXECUTABLES, 'xverif_mcp/pyproject.toml', 'xverif_mcp/src/xverif_mc
             'xdebug/schemas/v1/actions/signal.changes.response.schema.json',
             'xdebug/examples/requests/value.at.basic.json',
             'xdebug/examples/requests/signal.changes.basic.json')
-TREES = ('xdebug/examples', 'xdebug/schemas', 'xdebug/specs', 'xverif_mcp/src')
+TREES = ('xdebug/examples', 'xdebug/schemas', 'xdebug/specs', 'xverif_mcp/src',
+         'third_party/xif_agent', 'xentry/src', 'xbit/src', 'xloc', 'xsva', 'xdebug/mcp')
 
 
 def require(condition, code):
@@ -42,8 +43,9 @@ def selected(source, building=False):
         yield 'xdebug/Makefile'
     else:
         yield from EXECUTABLES
-    if (source / 'pyproject.toml').is_file():
-        yield 'pyproject.toml'
+    for name in ('pyproject.toml', 'xdebug/help.txt', 'xdebug/__init__.py'):
+        if (source / name).is_file():
+            yield name
     build_dirs = ('mk', 'xdebug/src', 'xdebug/tools', 'xdebug/third_party', 'xdebug/include')
     for prefix in TREES + (build_dirs if building else ()):
         root = source / prefix
@@ -51,6 +53,11 @@ def selected(source, building=False):
         for path in sorted(root.rglob('*')):
             relative = path.relative_to(source)
             if any(p.startswith('.') or p == '__pycache__' for p in relative.parts):
+                continue
+            if prefix in ('xloc', 'xsva') and ('tests' in relative.parts or
+                    path.suffix not in ('.py', '.yaml', '.json')):
+                continue
+            if prefix == 'xdebug/examples' and path.suffix != '.json':
                 continue
             require(not path.is_symlink(), 'WAVE_SOURCE_LINK')
             if not path.is_dir() and path.suffix not in ('.pyc', '.pyo', '.pem', '.key', '.log'):
@@ -107,7 +114,7 @@ def stage(source, root, builder=None):
             dst = work / name
             dst.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             shutil.copyfile(src, dst)
-            dst.chmod(0o700 if os.access(src, os.X_OK) else 0o600)
+            dst.chmod(0o700 if name == 'tools/xdebug' or os.access(src, os.X_OK) else 0o600)
         if builder:
             builder(work)
             return stage(work, root)
@@ -151,3 +158,14 @@ def check_linkage(env):
     listing = result.stdout.decode('utf8', errors='replace')
     require(not result.returncode and 'not found' not in listing and 'cannot be preloaded' not in listing
             and all(name in listing for name in env['LD_PRELOAD'].split(':')), 'WAVE_ABI_OR_NPI_MISMATCH')
+    # A global pip install must not override the selected MCP and tool wrapper.
+    program = ("from xverif_mcp.import_paths import ensure_tool_import_paths;"
+               "ensure_tool_import_paths();import xverif_mcp.server as s;"
+               "import xverif_loop.config as c;from pathlib import Path;"
+               "print(Path(s.__file__).resolve());print(Path(c.default_tool_path('xdebug')).resolve())")
+    probe = subprocess.run([env['XVERIF_PYTHON'], '-B', '-c', program], cwd=env['HOME'], env=env,
+                           timeout=20, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    home = Path(env['XVERIF_HOME'])
+    require(not probe.returncode and probe.stdout.decode('utf8', 'replace').splitlines()[-2:] ==
+            [str(home / 'xverif_mcp/src/xverif_mcp/server.py'), str(home / 'tools/xdebug')],
+            'WAVE_PYTHON_OR_TOOL_MISMATCH')

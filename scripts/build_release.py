@@ -9,7 +9,7 @@ import sys
 import zipfile
 
 ROOT=Path(__file__).resolve().parents[1]
-FORBIDDEN=re.compile(r'\bsh-etxn[0-9]+\b|/nfs/(?:workspace[0-9]*|regression)/[A-Za-z_][A-Za-z0-9_.-]+|[A-Z]:[/\\]Users[/\\][A-Za-z_][A-Za-z0-9_.-]+',re.I)
+FORBIDDEN=re.compile(r'\b[a-z]{2}-etx[a-z]*[0-9]+\b|/nfs/(?:workspace[0-9]*|regression)/[A-Za-z_][A-Za-z0-9_.-]+|[A-Z]:[/\\]Users[/\\][A-Za-z_][A-Za-z0-9_.-]+',re.I)
 SECRET=re.compile(r'-----BEGIN (?:RSA |EC |ENCRYPTED )?PRIVATE KEY-----\s+[A-Za-z0-9+/=]{24,}|(?:ghp_|github_pat_)[A-Za-z0-9_]{20,}')
 DENIED={'.private','.work','.git','bootstrap','state','identity','queue','jobs','runs','logs','backups','__pycache__'}
 
