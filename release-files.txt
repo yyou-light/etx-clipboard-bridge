@@ -18,6 +18,7 @@ clients/xverif_mcp.py
 config/read-project.example.json
 config/read-site.example.json
 config/site.example.json
+config/wave.example.json
 docs/AI_HANDOFF.md
 docs/ARCHITECTURE.md
 docs/BASELINE.md
@@ -25,6 +26,8 @@ docs/CONFIGURATION.md
 docs/OPERATIONS.md
 docs/QUICKSTART.md
 docs/ROUTING.md
+docs/WAVE.md
+etx/auto_wave.py
 etx/confluence.py
 etx/session_agent.py
 etx/session_control.py
@@ -35,6 +38,14 @@ etx/session_runner_pause.py
 etx/session_service.py
 etx/session_worker.py
 etx/site_config.py
+etx/wave_batch.py
+etx/wave_input.py
+etx/wave_mcp.py
+etx/wave_native.py
+etx/wave_queries.py
+etx/wave_queue.py
+etx/wave_runtime.py
+etx/wave_session.py
 etx_bridge.py
 local/clipboard_clock.py
 local/windows_etx_packet.ps1
@@ -44,11 +55,13 @@ release-files.txt
 scripts/build_release.py
 scripts/configure.py
 scripts/start.py
+scripts/wave_toolchain.py
 scripts/worker-env.sh
 templates/runner/etx-secure-read.yml
 templates/runner/secure-read.example.json
 templates/runner/secure_read.py
 tests/helpers.py
+tests/test_auto_wave.py
 tests/test_bridge_read.py
 tests/test_confluence.py
 tests/test_control.py
@@ -60,6 +73,10 @@ tests/test_read_batch.py
 tests/test_session.py
 tests/test_session_client.py
 tests/test_transport_queue.py
+tests/test_wave_batch.py
+tests/test_wave_contract.py
+tests/test_wave_native.py
+tests/test_wave_session.py
 worker-runtime/fsdb_access.py
 worker-runtime/sim_control.py
 worker-runtime/simmer_launch.py

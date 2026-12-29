@@ -16,6 +16,21 @@ from session_files import Files, private_directory, file_lock, atomic_json
 from session_worker import Worker
 from session_jobs import job_argv
 import confluence
+from site_config import site, wave_settings_id
+from wave_queries import validate_wave_queries, WaveQueryError
+
+
+def native_options(options, config):
+    keys(options, ('fsdb', 'queries'))
+    settings = site()
+    require('native' in settings['wave'] and config.get('wave_enabled') is True and
+            options['fsdb'] in config['wave_fsdbs'] and options['fsdb'] in settings['permissions']['wave_fsdbs'],
+            'FSDB_NOT_AUTHORIZED')
+    require(len(canonical(options)) <= 16384, 'WAVE_REQUEST_LIMIT')
+    try:
+        validate_wave_queries(options['queries'])
+    except WaveQueryError as exc:
+        raise Rejected(str(exc).split(':')[0]) from None
 
 
 class ControlWorker(Worker):
@@ -68,6 +83,7 @@ class ControlWorker(Worker):
         return {'workers':values,'control':{'activation_pending':not self.active(),
             'install_root':str(self.install),'job_sha256':self.job_sha,'config_sha256':self.config_sha,
             'wave_fsdbs':self.config['wave_fsdbs'],'max_workers':5,
+            'wave_native':wave_settings_id(site()) if 'native' in site()['wave'] else None,
             'confluence_read':confluence.capability(self.install,self.config)}}
 
     def status_many(self,args):
@@ -83,6 +99,8 @@ class ControlWorker(Worker):
 
     def submit_task(self,args):
         self.require_active()
+        if args.get('kind') == 'wave_followup':
+            return self.wave_followup(args)
         keys(args,('request_id','worker_id','profile','kind','options','command_box','launcher_sha256'))
         rid=identifier(args['request_id']);identifier(args['worker_id'])
         require(re.fullmatch('work0[1-5]',args['profile']) is not None,'BAD_WORKER_PROFILE')
@@ -97,6 +115,8 @@ class ControlWorker(Worker):
         elif args['kind']=='wave_probe':
             keys(options,())
             require(self.config.get('wave_enabled') is True,'WAVE_NOT_CONFIGURED')
+        elif 'native' in site()['wave']:
+            native_options(options, self.config)
         else:
             keys(options,('fsdb','queries'))
             require(options['fsdb'] in self.config['wave_fsdbs'],'FSDB_NOT_AUTHORIZED')
@@ -113,6 +133,8 @@ class ControlWorker(Worker):
         self.module.checked_box(args['command_box'])
         meta=self.state/(rid+'.task.json')
         specification={k:args[k] for k in ('request_id','worker_id','profile','kind','options','launcher_sha256')}
+        if args['kind'] == 'wave' and 'native' in site()['wave']:
+            specification['wave_native'] = wave_settings_id(site())
         with file_lock(self.state/'submit.lock'):
             if meta.exists():
                 require(Files.meta(meta)['specification']==specification,'REQUEST_ID_CONFLICT')
@@ -130,14 +152,58 @@ class ControlWorker(Worker):
                 elif state['state'] not in self.module.TERMINAL:self.require_coordinator(rid)
                 return dict(self.queue.snapshot(rid),created=created,kind=args['kind'])
 
+    def wave_followup(self, args):
+        # Authenticated RPC. Append read-only rows to an already signed, live job.
+        # This branch cannot schedule a process or change the selected file.
+        from auto_wave import auto_admit, auto_fetch
+        keys(args, ('kind', 'request_id', 'owner', 'options', 'wave_native'))
+        owner, rid = identifier(args['owner']), identifier(args['request_id'])
+        native_options(args['options'], self.config)
+        require(rid != owner and args['wave_native'] == wave_settings_id(site()) and
+                site()['wave']['native']['idle_seconds'], 'WAVE_SESSION_DISABLED')
+        path = self.state / (rid + '.task.json')
+        job = self.queue.job(owner)
+        with file_lock(self.state / 'submit.lock'):
+            origin = Files.meta(self.state / (owner + '.task.json'))['specification']
+            require(origin['kind'] == 'wave' and origin['request_id'] == owner and
+                    origin.get('wave_native') == args['wave_native'] and
+                    origin['options']['fsdb'] == args['options']['fsdb'], 'WAVE_OWNER_MISMATCH')
+            if path.exists():
+                require(Files.meta(path)['specification'] == args, 'REQUEST_ID_CONFLICT')
+            else:
+                require(not self.queue.job(rid).exists() and
+                        not (self.state / (rid + '.simulation.json')).exists(), 'REQUEST_ID_CONFLICT')
+            if (self.queue.snapshot(owner)['state'] in self.module.TERMINAL or
+                    not (job / 'wave-auto').is_dir() or not auto_fetch(job, owner, owner)):
+                return {'accepted': path.exists()}
+            accepted = auto_admit(job, owner, rid, args['options'],
+                                  lambda: atomic_json(path, {'specification': args}))
+            return {'accepted': accepted or path.exists()}
+
     def task_result(self,args):
         part='confluence_part' in args
         keys(args,('request_id','confluence_part','delta_sha256') if part else ('request_id',))
         rid=identifier(args['request_id'])
         path=self.state/(rid+'.task.json')
         require(path.exists(),'REQUEST_NOT_FOUND')
-        meta=Files.meta(path);state=self.queue.snapshot(rid)
+        meta=Files.meta(path)
         spec=meta['specification']
+        followup = spec['kind'] == 'wave_followup'
+        owner = identifier(spec['owner']) if followup else rid
+        state=self.queue.snapshot(owner)
+        if spec['kind'] in ('wave', 'wave_followup'):
+            require(spec['request_id'] == rid and spec['options']['fsdb'] in self.config['wave_fsdbs'],
+                    'FSDB_NOT_AUTHORIZED')
+            if spec.get('wave_native'):
+                require(not part and spec['wave_native'] == wave_settings_id(site()), 'WAVE_SETTINGS_CHANGED')
+                from auto_wave import auto_fetch
+                job = self.queue.job(owner)
+                partial = auto_fetch(job, owner, rid) if (job / 'wave-auto').is_dir() else None
+                state = dict(state, request_id=rid)
+                if partial and state['state'] not in self.module.TERMINAL:
+                    return dict(state, ready=False, provisional=partial, sha256=digest(canonical(partial)))
+                if followup:
+                    meta = Files.meta(self.state / (owner + '.task.json'))
         if spec['kind']==confluence.KIND:
             confluence.authorize(spec['options'],self.install,self.config)
             require(spec['request_id']==rid and state.get('worker_id')==spec['worker_id']
@@ -149,7 +215,21 @@ class ControlWorker(Worker):
         if not result.exists():return dict(state,ready=False,error='TASK_RESULT_NOT_PUBLISHED')
         data,_=self.result_files.read(result,196608)
         value=json.loads(data)
-        require(value.get('request_id')==rid,'TASK_RESULT_IDENTITY_MISMATCH')
+        require(value.get('request_id')==owner,'TASK_RESULT_IDENTITY_MISMATCH')
+        if followup:
+            wave = value.get('wave', {})
+            receipts = wave.get('session_turns', {}).get('receipts', {})
+            if not partial or receipts.get(rid) != digest(canonical(partial)):
+                value = dict(kind='wave', request_id=rid, result='FAIL', error='WAVE_TURN_UNCONFIRMED')
+            else:
+                wave.update(queries=partial['queries'], query_ok=partial['query_ok'],
+                            owner=owner, turn_sha256=receipts[rid], request_id=rid,
+                            turn_query_s=partial['query_exec_s'])
+                value['request_id'] = rid
+                if not partial['query_ok']:
+                    value['result'] = 'FAIL'
+            data = canonical(value)
+            require(len(data) <= 196608, 'WAVE_RESULT_SIZE_LIMIT')
         if part:
             return self.confluence_part(args,spec,state,result.parent,value)
         return dict(state,ready=True,bytes=len(data),sha256=digest(data),payload=value)

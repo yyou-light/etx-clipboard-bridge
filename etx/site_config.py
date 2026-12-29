@@ -35,7 +35,7 @@ def validate(value):
     if not isinstance(value,dict) or set(value)!=set(DEFAULT) or value['version']!=1:
         raise ValueError('INVALID_SITE_CONFIGURATION')
     remote=value['remote'];permissions=value['permissions'];wave=value['wave']
-    if set(remote)!=set(DEFAULT['remote']) or set(permissions)!=set(DEFAULT['permissions']) or set(wave)!=set(DEFAULT['wave']):
+    if set(remote)!=set(DEFAULT['remote']) or set(permissions)!=set(DEFAULT['permissions']) or set(wave) not in (set(DEFAULT['wave']),set(DEFAULT['wave'])|{'native'}):
         raise ValueError('INVALID_SITE_FIELDS')
     if not isinstance(remote['user'],str) or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_.-]{0,63}',remote['user']):
         raise ValueError('INVALID_REMOTE_USER')
@@ -58,8 +58,12 @@ def validate(value):
     if any(not any(PurePosixPath(p).is_relative_to(PurePosixPath(r)) for r in permissions['read_roots'])
            for p in permissions['write_roots']):
         raise ValueError('WRITE_ROOT_NOT_READABLE')
+    if 'native' in wave:
+        validate_native(wave,remote)
     for p in permissions['wave_fsdbs']:
-        if not p.endswith('.fsdb') or not PurePosixPath(p).is_relative_to(PurePosixPath(remote['regression_root'])):
+        if 'native' in wave and (str(PurePosixPath(p)) != p or len(p) > 2048 or any(ord(c)<32 for c in p)):
+            raise ValueError('INVALID_WAVEFORM_SCOPE')
+        if not p.endswith(('.fsdb','.shm') if 'native' in wave else '.fsdb') or not PurePosixPath(p).is_relative_to(PurePosixPath(remote['regression_root'])):
             raise ValueError('INVALID_WAVEFORM_SCOPE')
     if type(wave['enabled']) is not bool:raise ValueError('INVALID_WAVE_CONFIGURATION')
     if wave['enabled']:
@@ -125,3 +129,34 @@ def native_output(case,seed,profile):
     name='{target}__{simulator}__{case}__{seed}_{profile}'.format(
         target=remote['target'],simulator=remote['simulator'],case=case,seed=seed,profile=profile)
     return str(PurePosixPath(remote['regression_root'])/name)
+
+
+def validate_native(wave,remote):
+    params=wave['native']
+    if (not wave['enabled'] or wave['compatibility_patch']!='none' or
+            not isinstance(params,dict) or set(params)!=set('verdi_home library_dirs shm_home open_seconds lsf_seconds large_bytes large_open_seconds large_lsf_seconds idle_seconds'.split())):
+        raise ValueError('INVALID_NATIVE_SETTINGS')
+    for path in (remote['regression_root'], remote['lock_root']):
+        if str(PurePosixPath(path)) != path or path.startswith('//'):
+            raise ValueError('INVALID_NATIVE_PATH')
+    libs=params['library_dirs']
+    if not isinstance(libs,list) or len(libs)>16 or not isinstance(params['shm_home'],str):
+        raise ValueError('INVALID_NATIVE_LIBRARIES')
+    paths=[wave['root'],params['verdi_home'],*libs,remote['python'],remote['install_root'],remote['queue_root']]
+    paths.extend(p for p in [remote['eda_bin'],params['shm_home']] if p)
+    for path in paths:
+        if not re.fullmatch(r'/[a-zA-Z0-9_./+@-]+',path_setting(path)) or str(PurePosixPath(path))!=path or path.startswith('//'):
+            raise ValueError('INVALID_NATIVE_PATH')
+    for key,low,high in [('large_bytes',1,16*1024**3),('idle_seconds',0,300)]:
+        if type(params[key])!=int or not low<=params[key]<=high:
+            raise ValueError('INVALID_WAVE_BUDGET')
+    for prefix in ('','large_'):
+        opening,total=params[prefix+'open_seconds'],params[prefix+'lsf_seconds']
+        if type(opening)!=int or type(total)!=int or not 1<=opening<=total-45 or total>7200:
+            raise ValueError('INVALID_WAVE_DEADLINE')
+
+
+def wave_settings_id(settings):
+    data={k:settings[k] for k in ('wave','remote')}
+    data['files']=settings['permissions']['wave_fsdbs']
+    return sha256(json.dumps(data,sort_keys=True,separators=(',',':')).encode()).hexdigest()

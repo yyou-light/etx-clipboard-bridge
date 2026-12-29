@@ -11,7 +11,9 @@ import time
 import uuid
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'etx'))
-from site_config import site,configure,release_files
+from site_config import site,configure,release_files,wave_settings_id
+from wave_queries import validate_wave_queries, WaveQueryError
+from session_jobs import canonical
 from common import BridgeError,encoded,decoded,regular,private_dir,atomic_write,digest,ID_RE
 
 
@@ -90,9 +92,27 @@ class X11Client:
         elif operation in ('probe','lsf_probe','wave_metadata'):
             kind='wave_probe';options={}
         else:raise BridgeError('X11_OPERATION_NOT_SUPPORTED')
-        signature=digest(encoded({'operation':operation,'options':options}))
+        native = site()['wave'].get('native')
+        binding = wave_settings_id(site()) if native else None
+        if native and kind == 'wave':
+            try:
+                validate_wave_queries(options['queries'])
+            except WaveQueryError as exc:
+                raise BridgeError(str(exc)) from None
+            if len(encoded(options)) > 16384:
+                raise BridgeError('WAVE_REQUEST_LIMIT')
+        owner = None
+        key = {'operation': operation, 'options': options}
+        if native:
+            key['native'] = binding
+        signature = digest(encoded(key))
         for path in self.record_files():
             saved=decoded(regular(path,65536,True).read_bytes())
+            if (native and native['idle_seconds'] and kind == 'wave' and
+                    saved.get('native') == binding and saved.get('state') == 'submitted' and
+                    saved.get('options', {}).get('fsdb') == options['fsdb'] and
+                    saved.get('provisional_sha256') and not saved.get('owner')):
+                owner = saved['request_id']
             if saved.get('signature')==signature and saved.get('state')!='complete':
                 return {'request_id':saved['request_id'],'transport':'x11','status':saved['state'],'reused_request':True}
         rid=uuid.uuid4().hex
@@ -100,10 +120,29 @@ class X11Client:
             'signature':signature,'state':'preparing'}
         path=self.records/(rid+'.json');atomic_write(path,encoded(record))
         self.preparing_id=rid
+        record['native'] = binding
+        if owner:
+            args = dict(kind='wave_followup', request_id=rid, owner=owner, options=options, wave_native=binding)
+            record.update(state='submitting', owner=owner)
+            atomic_write(path, encoded(record))
+            reply = self.rpc(rid, 'submit_task', args, uuid.uuid5(uuid.UUID(rid),'turn').hex)
+            if reply.get('accepted') is True:
+                record['state'] = 'submitted'
+                atomic_write(path, encoded(record))
+                return dict(request_id=rid, transport='x11', status='submitted', reused_session=owner)
+            if reply.get('accepted') is not False:
+                raise BridgeError('WAVE_ADMISSION_UNKNOWN')
+            record.pop('owner')
+            record['state'] = 'preparing'
+            atomic_write(path, encoded(record))
         workers=self.rpc(rid,'workers',{})
         public=workers.get('control',{})
         if public.get('activation_pending'):raise BridgeError('CONTROL_ACTIVATION_PENDING')
-        required=Path(options['fsdb']).parent.name.rsplit('_',1)[-1] if kind=='wave' else None
+        if public.get('wave_native') != binding:
+            raise BridgeError('WAVE_SITE_MISMATCH')
+        if native and public['job_sha256'] != release_files()['etx/session_jobs.py']:
+            raise BridgeError('WAVE_DRIVER_CHANGED')
+        required=Path(options['fsdb']).parent.name.rsplit('_',1)[-1] if kind=='wave' and not native else None
         choices=[w for w in workers['workers'] if not w['busy'] and w.get('command_certificate') and
             w.get('parallel') and (required not in ('work01','work02','work03','work04','work05') or w['profile']==required)]
         if not choices:raise BridgeError('NO_MATCHING_IDLE_WORKER')
@@ -139,23 +178,41 @@ class X11Client:
         if not ID_RE.fullmatch(request_id):raise BridgeError('BAD_REQUEST_ID')
         path=self.records/(request_id+'.json');record=decoded(regular(path,65536,True).read_bytes())
         cached=self.output/(request_id+'.result.json')
+        if record['kind'] == 'wave' and record['options']['fsdb'] not in self.waveforms:
+            raise BridgeError('FSDB_NOT_AUTHORIZED')
         if cached.exists():
             raw=regular(cached,262144,True).read_bytes()
             if digest(raw)!=record.get('result_cache_sha256'):raise BridgeError('CACHED_RESULT_HASH_MISMATCH')
             return decoded(raw)
         result=self.rpc(request_id,'task_result',{'request_id':request_id})
         if not result.get('ready'):
+            if result.get('provisional'):
+                partial = result['provisional']
+                proof = digest(canonical(partial))
+                if (partial['request_id'] != request_id or partial['owner'] != record.get('owner', request_id)
+                        or partial['fsdb'] != record['options']['fsdb'] or result['sha256'] != proof
+                        or record.get('provisional_sha256', proof) != proof):
+                    raise BridgeError('WAVE_TURN_MISMATCH')
+                record.update(state='submitted', provisional_sha256=proof)
+                atomic_write(path, encoded(record))
             return dict(result,request_id=request_id,transport='x11',verified=False)
-        payload=result['payload'];raw=encoded(payload)
-        if len(raw)!=result['bytes'] or digest(raw)!=result['sha256']:
+        payload=result['payload'];raw=canonical(payload)
+        if payload.get('request_id') != request_id or len(raw)!=result['bytes'] or digest(raw)!=result['sha256']:
             raise BridgeError('X11_RESULT_HASH_MISMATCH')
         verified=result['state']=='exited' and result.get('exit_code')==0 and payload.get('result')=='PASS'
         if record['kind']=='wave':
             wave=payload.get('wave',{})
+            if record.get('provisional_sha256'):
+                proof = wave.get('session_turns', {}).get('receipts', {}).get(request_id)
+                if proof != record['provisional_sha256']:
+                    verified = False
+                    payload['error'] = 'WAVE_TURN_UNCONFIRMED'
             verified=verified and wave.get('query_ok') is True and wave.get('resource_release',{}).get('confirmed') is True and wave.get('lsf',{}).get('terminal_confirmed') is True
         value={'request_id':request_id,'transport':'x11','status':result['state'],'verified':verified,
             'result':payload.get('wave',payload),'result_sha256':result['sha256']}
         if record['kind']=='wave':
+            if payload.get('error'):
+                value['error'] = payload['error']
             value['fsdb']=record['options']['fsdb']
             value['resource_release']=payload.get('wave',{}).get('resource_release',{})
         data=encoded(value);atomic_write(cached,data)

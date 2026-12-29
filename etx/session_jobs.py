@@ -48,6 +48,19 @@ def ordinary(path, limit=524288):
     return path
 
 
+def native_fingerprint(settings):
+    from site_config import release_files, wave_settings_id, ROOT
+    files = release_files()
+    names = ['etx/' + name + '.py' for name in (
+        'auto_wave', 'wave_batch', 'wave_input', 'wave_mcp', 'wave_native', 'wave_queries',
+        'wave_runtime', 'wave_queue', 'wave_session', 'session_jobs', 'site_config', 'session_files')]
+    names.append('worker-runtime/fsdb_access.py')
+    for name in names:
+        path = ROOT / name
+        check(not path.is_symlink() and digest(path.read_bytes()) == files[name], 'WAVE_DRIVER_CHANGED')
+    return digest(canonical([wave_settings_id(settings), [files[name] for name in names]]))
+
+
 def job_argv(root, job_sha256, config_sha256, kind, request_id, profile, options):
     check(kind in ('selftest','wave','wave_probe','confluence_read_page'),'JOB_KIND_REJECTED')
     check(re.fullmatch('[0-9a-f]{32}',request_id) is not None and
@@ -55,6 +68,9 @@ def job_argv(root, job_sha256, config_sha256, kind, request_id, profile, options
     for value in (job_sha256,config_sha256):
         check(re.fullmatch('[0-9a-f]{64}',value) is not None,'JOB_HASH_REJECTED')
     spec={'kind':kind,'request_id':request_id,'profile':profile,'options':options}
+    if kind in ('wave','wave_probe') and 'native' in deployment_site()['wave']:
+        spec['driver'] = native_fingerprint(deployment_site())
+        spec['options'] = digest(canonical(options))
     if kind=='confluence_read_page':
         from site_config import release_files
         spec['reader_sha256']=release_files()['etx/confluence.py']
@@ -118,7 +134,7 @@ def selftest(options, output, request_id, profile):
         'business_simulations':0}
 
 
-def require_no_other_writer(queue, fsdb, request_id, slot):
+def require_no_other_writer(queue, fsdb, request_id, slot, metadata=None):
     path=queue/'active.json'
     if not path.exists():return
     active=json.loads(ordinary(path,65536).read_bytes())
@@ -126,6 +142,22 @@ def require_no_other_writer(queue, fsdb, request_id, slot):
     for writer in ids:
         if writer==request_id:continue  # This queue entry owns the read request.
         check(re.fullmatch('[0-9a-f]{32}',writer) is not None,'BAD_WRITER_RECORD')
+        if metadata is not None:
+            task = metadata / (writer + '.task.json')
+            if task.exists() and not (metadata / (writer + '.simulation.json')).exists():
+                other = json.loads(ordinary(task, 65536).read_bytes())['specification']
+                if other['request_id'] == writer and other['kind'] in ('wave','wave_probe','selftest','confluence_read_page'):
+                    continue
+            simulation = metadata / (writer + '.simulation.json')
+            if simulation.exists():
+                from site_config import native_output
+                other = json.loads(ordinary(simulation, 65536).read_bytes())['specification']
+                check(other['request_id'] == writer, 'BAD_WRITER_RECORD')
+                base = native_output(other['case'], other['seed'], other['profile'])
+                target = Path(base) / deployment_site()['remote']['fsdb_name']
+                check(target != fsdb, 'FSDB_ACTIVE_WRITER')
+                if not (queue/'jobs'/writer/'output/fsdb-write.json').exists():
+                    continue
         job=queue/'jobs'/writer
         state=json.loads(ordinary(job/'state.json',65536).read_bytes())
         if state['state'] in ('exited','not_started','launch_failed'):continue
@@ -221,6 +253,10 @@ def main():
     fields={'kind','request_id','profile','options'}
     if spec.get('kind')=='confluence_read_page':
         fields.add('reader_sha256')
+    native = spec.get('kind') in ('wave','wave_probe') and 'native' in deployment_site()['wave']
+    if native:
+        fields.add('driver')
+        check(spec.get('driver') == native_fingerprint(deployment_site()), 'WAVE_DRIVER_CHANGED')
     check(set(spec)==fields,'JOB_FIELDS_REJECTED')
     check(os.environ.get('ETX_SIM_REQUEST_ID')==spec['request_id'],'JOB_OWNER_MISMATCH')
     output=Path(os.environ['ETX_SIM_OUTPUT_DIR'])
@@ -239,6 +275,10 @@ def main():
             reader={'__name__':'confluence_job','__file__':str(path)}
             exec(compile(source,str(path),'exec'),reader)
             result=reader['task'](Path(config_path).parent,config,spec['options'],spec['request_id'],output)
+        elif native:
+            sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'worker-runtime'))
+            from wave_queue import dispatch
+            result = dispatch(config, spec, output, deployment_site())
         elif spec['kind']=='wave':
             sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'worker-runtime'))
             result=wave(config,spec['options'],output,spec['request_id'])

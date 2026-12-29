@@ -17,7 +17,7 @@ import traceback
 import unittest
 import uuid
 from pathlib import Path
-from site_config import site, configure, release_identity
+from site_config import site, configure, release_identity, wave_settings_id
 
 from session_protocol import (Crypto, Rejected, require, canonical, strict_json,
     digest, MAX_SESSION, MAGIC,is_frame,normalize_frame,identifier,validate_request)
@@ -304,7 +304,8 @@ def start_files(config, config_path, popen=None, sleep=time.sleep, inspect=None,
                 receiver.get('endpoint_id')==config['endpoint_id'] and
                 supervisor.get('generation')==receiver.get('generation') and
                 supervisor.get('child_pid')==receiver.get('pid')):
-            if receiver.get('release')==expected_release:
+            expected_wave = wave_settings_id(site()) if 'native' in site()['wave'] else None
+            if receiver.get('release')==expected_release and receiver.get('wave_native') == expected_wave:
                 return {'state':'ready','endpoint_id':config['endpoint_id'],
                     'supervisor_pid':supervisor['pid'],'receiver_pid':receiver['pid'],
                     'generation':receiver['generation'],'lease_seconds':receiver['lease_seconds'],
@@ -457,6 +458,7 @@ def serve(config, config_path, pause_requested, generation=0):
                 'display':config['display'],'lease_number':1,
                 'lease_seconds':config['session_seconds'],'read_roots':config['allowed_roots'],
                 'write_roots':config['write_roots'],'workers_enabled':worker is not None,
+                'wave_native':wave_settings_id(site()) if 'native' in site()['wave'] else None,
                 'release':release_identity()}
             if os.name=='posix':
                 from session_runner_pause import identity

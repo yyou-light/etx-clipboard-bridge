@@ -13,8 +13,9 @@
 | `remote.lsf_queue` / `target` / `simulator` | 现有 LSF/simmer 适配的队列、target 与输出命名信息 |
 | `remote.fsdb_name` | 本 flow 的 FSDB 文件名，默认 `waves.fsdb` |
 | `permissions.read_roots` / `write_roots` | 显式文件范围；写范围必须在读范围内，不能为 `/` |
-| `permissions.wave_fsdbs` | 已授权、已完成 FSDB 的准确路径，禁止父目录代替白名单 |
-| `wave.enabled` / `root` / `release` | 可选外部后端与准确发布摘要；默认关闭 |
+| `permissions.wave_fsdbs` | 已授权且停止写入的 FSDB 精确路径。原生模式另支持精确的 SHM 目录 |
+| `wave.enabled` / `root` / `release` | 可选外部后端或原生工具存储根与准确摘要，默认关闭 |
+| `wave.native` | 可选原生后端，参见[参数表、安装和回退](WAVE.md)及[配置样例](../config/wave.example.json) |
 | `wave.compatibility_patch` | `none` 或已验证的 `time-loop-v1`，不能静默适配未知后端 |
 | `monitor_interval_seconds` | 跟进运行任务的默认间隔，当前为 `300` 秒 |
 
@@ -24,7 +25,7 @@
 
 Windows 和 Linux 的私钥分别生成，不打入公共发布包。Windows `.private/` ACL 限制到当前身份及 SYSTEM；Linux 配置、身份和队列使用当前用户的私有权限。
 
-波形适配要求使用者已有兼容的 xverif 后端、LSF 和许可，且配置两端相同的准确 FSDB 清单。后端的厂商软件、库和许可证均不在本仓库。来源部署验收的是 `verdi/Y-2026.03-1S`；实际版本由外部后端配置，本工具不会自动切换，其他版本须另行验证。
+原生查询需要站点自行提供 xverif、Verdi、NPI、LSF 和许可。工具目录和版本由站点指定。配置摘要必须匹配，站点验收需核对探测和实际查询回执。
 
 ## 单文件读取
 

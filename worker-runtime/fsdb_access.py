@@ -39,7 +39,11 @@ def fsdb_access(path, write=False):
         except BlockingIOError:
             raise FsdbInUse('FSDB_FILE_IN_USE')
         if write:
-            leases = Path(site()['remote']['queue_root'])/'readers' / fsdb_slot(path)
+            queue = Path(site()['remote']['queue_root'])
+            guard = queue/'fsdb-readers'/identity
+            if guard.is_symlink() or (guard.exists() and any(guard.iterdir())):
+                raise FsdbInUse('FSDB_READER_NOT_CLOSED')
+            leases = queue/'readers' / fsdb_slot(path)
             if leases.is_dir():
                 for entry in leases.glob('*.json'):
                     info = entry.lstat()

@@ -1,0 +1,17 @@
+{
+  "enabled": true,
+  "root": "/opt/waves/private-store",
+  "release": "REPLACE_WITH_SHA256",
+  "compatibility_patch": "none",
+  "native": {
+    "verdi_home": "/opt/eda/verdi",
+    "library_dirs": [],
+    "shm_home": "",
+    "open_seconds": 110,
+    "lsf_seconds": 240,
+    "large_bytes": 1073741824,
+    "large_open_seconds": 600,
+    "large_lsf_seconds": 900,
+    "idle_seconds": 0
+  }
+}
