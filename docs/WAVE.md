@@ -1,6 +1,25 @@
-# 0.5.0 可选波形组件
+# 可选波形组件
 
 只需要文件传输或 Confluence 时，请保持默认的 `wave.enabled=false`。本页面向使用 Linux、LSF、xverif 和 Verdi NPI 的站点。所有厂商工具、许可和 xverif 源码均由站点自行提供。桥接器只提交固定的只读任务。
+
+## AI 先检查现场
+
+基础安装、配对或重启从[AI 安装指南](AI_INSTALL.md)进入。仅在用户要求查看或配置波形时检查相应依赖。两端各自安装目录中运行一次本地检查。
+
+~~~powershell
+python -B scripts/ai_install.py inspect --wave
+~~~
+
+~~~bash
+python3 -B scripts/ai_install.py inspect --wave
+~~~
+
+Windows 报告传输配置、Codex CLI、原生开关和授权文件数量。Linux 从已选工具摘要、XVERIF_HOME、VERDI_HOME 和 PATH 识别工具。已知候选目录可追加 --source、--verdi-home、--compiler 的绝对路径。探测只返回存在性标志，不执行厂商程序。结合用户授权按以下顺序处理。
+
+1. 已有健康站点时复用本地版本，直接按第 4 节核对。仅查看可用性时不要提交探测作业。
+2. 若 xverif_tree 为真，优先暂存已有构建。只有源码时才补齐编译工具并按第 2 节构建。缺少许可证或工具来源时，向用户说明具体缺项。
+3. 配置变更由 AI 在私有副本中完成。保留其他设置并输出差异摘要，不打印个人数据。若回归根、队列或 Python 不合适，先处理站点配置。这些字段超出波形专用 apply 的修改范围。
+4. 第 4 节实际验收需要用户授权具体文件。只在用户要接入 Codex 时处理第 5 节。未注册 MCP 也能用查询命令。
 
 ## 1. 选择安装路径
 
@@ -112,3 +131,25 @@ python clients/xverif_client.py --config $Transport result --request-id $Request
 - 文件仍在写入、两秒内身份发生变化或锁冲突时，停止读取。没有 stdout 结束标记也能检查已停止写入的波形。读取结束后再核对源身份。
 - 出现 `LSF_TIMEOUT_NEEDS_REVIEW`、作业号缺失或释放未确认时保留该路径的读登记。用原请求的私有 bsub 和 LSF 日志核对作业与进程，交由站点维护者按现有恢复流程处置。不要清空队列或批量删除读登记。
 - `WAVE_ABI_OR_NPI_MISMATCH` 时检查工具根、动态库目录和编译器 ABI。NPI 诊断只回传请求匹配的阶段词、长度与摘要。原始日志、私有配置、转换缓存和现场资料均不得上传到公开仓库。
+
+## 5. 可选的 Codex MCP 注册
+
+在用户明确要求注册后，由 AI 在 Windows 安装根执行以下步骤。先运行本地自检。它启动随包的 stdio 服务，只调用初始化和工具列表，不提交 ETX 作业、不注册服务、不回显文件清单。
+
+~~~powershell
+python -B scripts/ai_install.py mcp-check
+~~~
+
+要求返回 local_mcp_ready，并且包含 xverif_bridge_status、xverif_bridge_probe、xverif_wave_query、xverif_bridge_result 四个工具。若失败，核对所选 Python、当前安装根、传输设置、原生后端和获准文件。不要自动修改授权范围。
+
+按 [Codex MCP 官方说明](https://developers.openai.com/codex/mcp/) 操作。先用 codex mcp list 核对同名项和相同服务，不输出其他服务的参数、环境变量或密钥。已有相同配置时复用。若名称被其他安装占用，保留旧项并确认目标名称。只在用户要求新增、已确认没有冲突时执行下列注册命令。CLI 配置默认作用于当前用户。若只授权项目范围，请按官方说明配置可信项目的本地配置文件，不执行用户级注册。
+
+~~~powershell
+$PythonExe = python -c "import sys; print(sys.executable)"
+$Server = (Resolve-Path -LiteralPath 'clients/xverif_mcp.py').Path
+$Transport = (Resolve-Path -LiteralPath '.private/x11/session/xverif-transport.json').Path
+codex mcp add etx_wave -- $PythonExe -B $Server --config $Transport
+codex mcp list
+~~~
+
+无 CLI 时沿用第 4 节，或在支持本地 stdio 的宿主中配置同样的绝对命令和参数。路径只留在本机，禁止将个人配置提交到仓库。宿主加载后调用 xverif_bridge_status 验证可见性。它读取本地状态，不证明 ETX 或许可证就绪。实际探测和波形查询仍按第 4 节完成，已有请求一律按原编号取结果。报告时分别说明本地工具是否就绪、宿主是否已注册、真实查询是否通过。

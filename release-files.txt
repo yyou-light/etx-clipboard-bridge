@@ -20,6 +20,7 @@ config/read-site.example.json
 config/site.example.json
 config/wave.example.json
 docs/AI_HANDOFF.md
+docs/AI_INSTALL.md
 docs/ARCHITECTURE.md
 docs/BASELINE.md
 docs/CONFIGURATION.md
@@ -52,6 +53,7 @@ local/windows_etx_packet.ps1
 local/windows_read_files.py
 local/windows_session.py
 release-files.txt
+scripts/ai_install.py
 scripts/build_release.py
 scripts/configure.py
 scripts/start.py
@@ -61,6 +63,7 @@ templates/runner/etx-secure-read.yml
 templates/runner/secure-read.example.json
 templates/runner/secure_read.py
 tests/helpers.py
+tests/test_ai_install.py
 tests/test_auto_wave.py
 tests/test_bridge_read.py
 tests/test_confluence.py

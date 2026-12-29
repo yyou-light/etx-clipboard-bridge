@@ -1,4 +1,6 @@
-# Confluence 图文读取与 AI 交接
+# AI 使用桥接器和 Confluence 图文读取
+
+安装、升级或恢复先走[AI 安装指南](AI_INSTALL.md)。用户只要读取文件时无需启用下列组件。
 
 ## 可选波形组件
 
@@ -6,7 +8,7 @@
 
 ## Confluence
 
-适用于 0.5.0 的 Windows 客户端和 ETX 接收器。Confluence Data Center 读取默认关闭，启用后只通过现有剪切板会话和一名空闲 Worker 回传。ETX 所在网络仍须能够访问获准的 Confluence 站点。没有页面写入、空间搜索或任意附件下载入口。
+适用于同版本的 Windows 客户端和 ETX 接收器。Confluence Data Center 读取默认关闭，启用后只通过现有剪切板会话和一名空闲 Worker 回传。ETX 所在网络仍须能够访问获准的 Confluence 站点。没有页面写入、空间搜索或任意附件下载入口。
 
 ## 接手时先核对
 

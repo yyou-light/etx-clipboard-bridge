@@ -80,14 +80,18 @@ def prompt(value,label,default=None):
     return result or default
 
 
-def windows(args):
+def windows(args, *, readonly_site=None):
     if os.name!='nt':raise ValueError('WINDOWS_REQUIRED')
     private=ROOT/'.private';private.mkdir(mode=0o700,exist_ok=True);private_windows(private)
     site_path=private/'site.json'
     if (private/'x11/session/client.json').exists():
         raise ValueError('CONFIGURATION_EXISTS: use start.py for ordinary restarts')
     settings=copy.deepcopy(DEFAULT)
-    if site_path.exists():settings=json.loads(site_path.read_bytes())
+    if readonly_site is not None:
+        if site_path.exists() or readonly_site['permissions']['write_roots'] or readonly_site['wave']['enabled']:
+            raise ValueError('FRESH_READ_ONLY_SITE_REQUIRED')
+        settings=copy.deepcopy(readonly_site)
+    elif site_path.exists():settings=json.loads(site_path.read_bytes())
     elif args.site:settings=json.loads(Path(args.site).read_bytes())
     else:
         remote=settings['remote']
